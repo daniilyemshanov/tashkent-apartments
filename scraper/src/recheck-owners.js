@@ -126,7 +126,9 @@ async function main() {
         const msgInfo = await getTelegramMessageInfo(listing.id);
         let autoDeleted = false;
         if (msgInfo?.telegram_chat_id && msgInfo?.telegram_message_id && !msgInfo.telegram_deleted) {
-          autoDeleted = await deleteTelegramMessage(msgInfo.telegram_chat_id, msgInfo.telegram_message_id);
+          autoDeleted = await deleteTelegramMessage(msgInfo.telegram_chat_id, msgInfo.telegram_message_id, {
+            allowUnrecoverable: true,
+          });
           if (autoDeleted) await markTelegramDeleted(listing.id);
         }
 

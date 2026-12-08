@@ -44,20 +44,25 @@ async function fetchAgentBacklog() {
   return all;
 }
 
+const DEFAULT_CLEAN_LIMIT = Number(process.env.CLEAN_AGENT_LIMIT) || 40;
+
 // Возвращает статистику + список объявлений, которые не получилось
 // удалить (для печати ссылок вручную) и список без сохранённого id
 // (старый мусор, отправленный до миграции message tracking).
-export async function cleanAgentBacklog({ quiet = false } = {}) {
+export async function cleanAgentBacklog({ quiet = false, limit = DEFAULT_CLEAN_LIMIT } = {}) {
   const backlog = await fetchAgentBacklog();
   const withId = backlog.filter((l) => l.telegram_chat_id && l.telegram_message_id);
   const withoutId = backlog.filter((l) => !(l.telegram_chat_id && l.telegram_message_id));
+  const batch = Number.isFinite(limit) && limit > 0 ? withId.slice(0, limit) : withId;
 
   let deleted = 0;
   let failed = 0;
   const manualWithId = [];
 
-  for (const listing of withId) {
-    const ok = await deleteTelegramMessage(listing.telegram_chat_id, listing.telegram_message_id);
+  for (const listing of batch) {
+    const ok = await deleteTelegramMessage(listing.telegram_chat_id, listing.telegram_message_id, {
+      allowUnrecoverable: true,
+    });
     if (ok) {
       await markTelegramDeleted(listing.id);
       deleted++;

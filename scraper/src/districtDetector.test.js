@@ -1,0 +1,159 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { detectDistrict, detectByCoords, pointInPolygon, findNearestMetro, resolvePreciseCoords } from './districtDetector.js';
+import { DISTRICTS, normalizeDistrict } from './districts.js';
+
+test('detectDistrict resolves all 12 Tashkent districts by metro stations (RU + UZ)', () => {
+  assert.equal(detectDistrict({ title: '2-комн возле метро Буюк Ипак Йули' }), 'Мирзо-Улугбекский');
+  assert.equal(detectDistrict({ address: 'метро Максим Горький, 4 этаж' }), 'Мирзо-Улугбекский');
+  assert.equal(detectDistrict({ title: 'Космонавтов метро рядом, 3 комн' }), 'Мирабадский');
+  assert.equal(detectDistrict({ description: 'Квартира у metro Oybek, Ming orik' }), 'Мирабадский');
+  assert.equal(detectDistrict({ title: 'Возле м. Новза, новостройка' }), 'Чиланзарский');
+  assert.equal(detectDistrict({ address: 'metro Mirzo Ulugbek, 5/9' }), 'Чиланзарский');
+  assert.equal(detectDistrict({ address: 'метро Олмазор, новостройка' }), 'Чиланзарский');
+  assert.equal(detectDistrict({ title: 'Рядом метро Бодомзор, срочно' }), 'Юнусабадский');
+  assert.equal(detectDistrict({ address: 'st. Minor, Turkiston' }), 'Юнусабадский');
+  assert.equal(detectDistrict({ title: 'Около метро Дустлик / Машинасозлар' }), 'Яшнабадский');
+  assert.equal(detectDistrict({ address: 'metro Chorsu, Tinchlik' }), 'Шайхантахурский');
+  assert.equal(detectDistrict({ title: 'метро Беруни, 2/5' }), 'Шайхантахурский');
+  assert.equal(detectDistrict({ title: 'Каракамыш 2/4, Медгородок' }), 'Алмазарский');
+  assert.equal(detectDistrict({ title: 'Дустлик-2, Йулдош, новостройка' }), 'Янгихаётский');
+  assert.equal(detectDistrict({ title: 'метро Чоштепа, Сергели' }), 'Сергелийский');
+  assert.equal(detectDistrict({ title: 'метро Кипчак, Сергели' }), 'Сергелийский');
+});
+
+test('detectDistrict resolves old Soviet names, massivs, and residential complexes (ЖК)', () => {
+  assert.equal(detectDistrict({ title: 'Максим Горький, Ц-1, рядом Экопарк' }), 'Мирзо-Улугбекский');
+  assert.equal(detectDistrict({ title: "ЖК Assalom Do'rmon Yo'li, СамПИ" }), 'Мирзо-Улугбекский');
+  assert.equal(detectDistrict({ address: 'Госпитальный базар, Узбум' }), 'Мирабадский');
+  assert.equal(detectDistrict({ title: 'ЖК NRG Oybek, Modera Towers' }), 'Мирабадский');
+  assert.equal(detectDistrict({ address: 'ул. Бабура, ЖК Bobur Residence' }), 'Яккасарайский');
+  assert.equal(detectDistrict({ title: 'Шота Руставели, Кушбеги, Братские могилы' }), 'Яккасарайский');
+  assert.equal(detectDistrict({ title: 'ЖК High Town City, Ц-5, Мегапланет' }), 'Юнусабадский');
+  assert.equal(detectDistrict({ title: 'ЖК Nest One, Tashkent City, Себзар' }), 'Шайхантахурский');
+  assert.equal(detectDistrict({ address: 'Каракамыш 2/4, Тансыкбаева' }), 'Алмазарский');
+  assert.equal(detectDistrict({ title: 'ЖК Olmazor Business City, Riviera' }), 'Алмазарский');
+  assert.equal(detectDistrict({ title: 'Старый ТашМИ, Янгиабад' }), 'Яшнабадский');
+  assert.equal(detectDistrict({ title: "Лисунова 2, ЖК NRG-BI Sad'O" }), 'Яшнабадский');
+  assert.equal(detectDistrict({ title: 'Фархадский базар, Изза, Урикзор' }), 'Учтепинский');
+  assert.equal(detectDistrict({ address: 'Катартал, Актепа, ТРЦ Parus' }), 'Чиланзарский');
+  assert.equal(detectDistrict({ address: 'ТЦ Компас, массив Водник, Куйлюк' }), 'Бектемирский');
+  assert.equal(detectDistrict({ title: 'Ташкент Индекс, Дустлик-2, Йулдош' }), 'Янгихаётский');
+  assert.equal(detectDistrict({ district_raw: 'Район не указан', title: 'Сергели 6, массив Строитель' }), 'Сергелийский');
+});
+
+test('detectDistrict separates Chilanzar vs Uchtepa quarters and Old vs New TashMI', () => {
+  assert.equal(detectDistrict({ address: 'Чиланзар 12 квартал' }), 'Учтепинский');
+  assert.equal(detectDistrict({ address: 'Чиланзар 23, 4 этаж' }), 'Учтепинский');
+  assert.equal(detectDistrict({ address: 'Чиланзар 5 квартал' }), 'Чиланзарский');
+  assert.equal(detectDistrict({ address: 'Алгоритм 31 квартал' }), 'Учтепинский');
+  assert.equal(detectDistrict({ address: 'Старый ТашМИ' }), 'Яшнабадский');
+  assert.equal(detectDistrict({ address: 'Новый ТашМИ, Медгородок' }), 'Алмазарский');
+});
+
+test('detectDistrict respects field priority and ignores proximity phrases in description', () => {
+  assert.equal(
+    detectDistrict({
+      address: 'ул. Бабура',
+      title: '3-комн квартира',
+      description: '10 минут до Юнусабада, рядом с Чорсу',
+    }),
+    'Яккасарайский'
+  );
+  assert.equal(
+    detectDistrict({
+      description: 'Уютная квартира, 10 минут до метро Космонавтов, рядом с парком',
+    }),
+    null
+  );
+});
+
+test('detectDistrict falls back to Tashkent coordinates when text has no match', () => {
+  assert.equal(detectDistrict({ title: 'Срочно 2-комн квартира', lat: 41.365, lng: 69.285 }), 'Юнусабадский');
+  assert.equal(detectDistrict({ title: 'Срочно 2-комн квартира', lat: 41.215, lng: 69.335 }), 'Бектемирский');
+  assert.equal(detectDistrict({ title: 'Срочно 2-комн квартира', lat: 39.654, lng: 66.959 }), null);
+});
+
+test('pointInPolygon and GeoJSON polygons resolve contested border points accurately', () => {
+  const square = [
+    [69.2, 41.2],
+    [69.3, 41.2],
+    [69.3, 41.3],
+    [69.2, 41.3],
+    [69.2, 41.2],
+  ];
+  assert.equal(pointInPolygon(41.25, 69.25, square), true);
+  assert.equal(pointInPolygon(41.35, 69.25, square), false);
+
+  // Яккасарай vs Мирабад (граница около 69.272)
+  assert.equal(detectByCoords(41.28, 69.26), 'Яккасарайский');
+  assert.equal(detectByCoords(41.28, 69.285), 'Мирабадский');
+
+  // Сергели vs Янгихаёт (граница около 41.210)
+  assert.equal(detectByCoords(41.225, 69.22), 'Сергелийский');
+  assert.equal(detectByCoords(41.19, 69.22), 'Янгихаётский');
+
+  // Чиланзар vs Учтепа (граница около 69.188)
+  assert.equal(detectByCoords(41.28, 69.21), 'Чиланзарский');
+  assert.equal(detectByCoords(41.28, 69.16), 'Учтепинский');
+});
+
+test('all 12 GeoJSON district names match canonical names in districts.js', () => {
+  const geo = JSON.parse(readFileSync(new URL('./data/tashkent_districts.geojson', import.meta.url), 'utf8'));
+  const canonicalSet = new Set(DISTRICTS.map((d) => d.canonical));
+  assert.equal(geo.features.length, 12);
+  for (const f of geo.features) {
+    const name = f.properties?.name;
+    assert.ok(canonicalSet.has(name), `Unknown canonical district: ${name}`);
+    assert.equal(normalizeDistrict(name), name);
+  }
+});
+
+test('findNearestMetro returns nearest station within 1500m and null beyond', () => {
+  const nearOybek = findNearestMetro(41.296, 69.279);
+  assert.ok(nearOybek);
+  assert.equal(nearOybek.name, 'Ойбек');
+  assert.ok(nearOybek.distanceMeters > 0 && nearOybek.distanceMeters <= 1500);
+
+  // Точка далеко за пределами 1500 м от любой станции
+  assert.equal(findNearestMetro(41.42, 69.42), null);
+  assert.equal(findNearestMetro(39.65, 66.96), null);
+});
+
+test('resolvePreciseCoords prioritizes exact coords, then landmarks/ZhK/metro, then district centroid', () => {
+  // 1. Точные координаты с площадки
+  const exact = resolvePreciseCoords({
+    title: 'Ттз 4 га якин Байжигитда 1 хонали кв сотилади',
+    district: 'Мирзо-Улугбекский',
+    geo_coords: { lat: 41.3125, lng: 69.2815 },
+  });
+  assert.deepEqual(exact, { lat: 41.3125, lng: 69.2815, precision: 'exact', matchedLabel: null });
+
+  // 2. Ориентир без координат — ТТЗ-4, а не центр Мирзо-Улугбекского района
+  const ttz4 = resolvePreciseCoords({
+    title: 'Ттз 4 га якин Байжигитда 1 хонали кв сотилади',
+    district: 'Мирзо-Улугбекский',
+  });
+  assert.equal(ttz4.precision, 'landmark');
+  assert.equal(ttz4.matchedLabel, 'ТТЗ-4');
+  assert.ok(Math.abs(ttz4.lat - 41.3575) < 0.005);
+  assert.ok(Math.abs(ttz4.lng - 69.3735) < 0.005);
+
+  // 3. ЖК из title
+  const nrg = resolvePreciseCoords({
+    title: 'Продаётся 3-комн в ЖК NRG Oybek',
+    district: 'Мирабадский',
+  });
+  assert.equal(nrg.precision, 'landmark');
+  assert.equal(nrg.matchedLabel, 'ЖК NRG Oybek');
+
+  // 4. Только район (игнорируя "10 минут до ..." в description)
+  const distOnly = resolvePreciseCoords({
+    title: 'Срочно продаётся 2-комн квартира',
+    description: '10 минут до метро Чорсу, хороший ремонт',
+    district: 'Юнусабадский',
+  });
+  assert.equal(distOnly.precision, 'district');
+  assert.equal(distOnly.matchedLabel, null);
+});

@@ -293,6 +293,57 @@ export async function fetchRealtingListings(dealType = 'sale', propertyType = 'a
  * подтверждены — ищем по нескольким распространённым вариантам и
  * запасному варианту (самый длинный текстовый блок на странице).
  */
+const UI_CHROME_RE = /Рекомендовать|Цена по запросу|Показать номер|Написать продавцу|^\d+$/im;
+const COOKIE_BANNER_RE =
+  /\bcookies?\b|улучшить производительность сайта|ваш опыт использования сайта|статистических показателей использования сайта|идентификации пользователей|агрегатируется/i;
+const EXCLUDED_CONTAINER_SELECTOR =
+  '[class*="cookie" i], [id*="cookie" i], [class*="consent" i], [id*="consent" i], [class*="modal" i], [class*="popup" i], [class*="banner" i], footer, header, nav';
+
+export function sanitizeRealtingDescription(text) {
+  const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned || COOKIE_BANNER_RE.test(cleaned)) return '';
+  return cleaned;
+}
+
+function looksLikeRealDescription(text) {
+  if (!text || text.length < 40) return false;
+  if (UI_CHROME_RE.test(text) || COOKIE_BANNER_RE.test(text)) return false;
+  const hasSentencePunctuation = /[.,!?]/.test(text);
+  const hasMultipleWords = text.trim().split(/\s+/).length >= 6;
+  return hasSentencePunctuation && hasMultipleWords;
+}
+
+export function extractRealtingDescription($) {
+  const candidates = [];
+  $(
+    '[itemprop="description"], #blockDescription, [class*="object-description"], [class*="property-description"], [class*="description"]'
+  ).each((_, el) => {
+    const node = $(el);
+    if (node.closest(EXCLUDED_CONTAINER_SELECTOR).length > 0) return;
+    const text = sanitizeRealtingDescription(node.clone().find('style, script').remove().end().text());
+    if (text) candidates.push(text);
+  });
+
+  let description = candidates.find((t) => looksLikeRealDescription(t)) || candidates[0] || '';
+
+  if (!looksLikeRealDescription(description)) {
+    // запасной вариант: самый длинный текстовый блок внутри карточки/контента,
+    // исключая модалки, футеры и cookie-баннеры.
+    const root = $('main, [class*="object"], [class*="property"], article').first();
+    const scope = root.length ? root.find('div, p') : $('div, p');
+    let longest = '';
+    scope.each((_, el) => {
+      const node = $(el);
+      if (node.closest(EXCLUDED_CONTAINER_SELECTOR).length > 0) return;
+      const t = sanitizeRealtingDescription(node.clone().children().remove().end().text());
+      if (looksLikeRealDescription(t) && t.length > longest.length && t.length < 3000) longest = t;
+    });
+    if (longest) description = longest;
+  }
+
+  return sanitizeRealtingDescription(description);
+}
+
 export async function fetchRealtingDetails(url) {
   const { data: html } = await getWithRetry(
     url,
@@ -305,44 +356,7 @@ export async function fetchRealtingDetails(url) {
   );
   const $ = cheerio.load(html);
 
-  let description =
-    $('[class*="description"]').first().text().trim() ||
-    $('[itemprop="description"]').first().text().trim();
-
-  // 19.08.2026: фолбэк "самый длинный текстовый блок" иногда ловил не
-  // абзац описания, а соседний служебный блок страницы (цена/счётчик
-  // фото/кнопка "Рекомендовать" — всё это лежит рядом с описанием в
-  // одном родительском div и суммарно текста там больше, чем в самом
-  // описании). Признак такого блока — он состоит из коротких строк-
-  // ярлыков интерфейса, а не связного текста продавца. Отсекаем два
-  // источника ложных срабатываний:
-  //  1) явные фразы интерфейса Realting, которые не может написать
-  //     продавец в описании;
-  //  2) блоки без единого предложения (нет точки/запятой И длиннее
-  //     одного слова) — реальное описание почти всегда хотя бы одно
-  //     предложение, а ярлыки типа "Цена по запросу"/"1"/"Рекомендовать"
-  //     идут короткими строками без пунктуации.
-  const UI_CHROME_RE = /Рекомендовать|Цена по запросу|Показать номер|Написать продавцу|^\d+$/im;
-
-  function looksLikeRealDescription(text) {
-    if (!text || text.length < 40) return false;
-    if (UI_CHROME_RE.test(text)) return false;
-    const hasSentencePunctuation = /[.,!?]/.test(text);
-    const hasMultipleWords = text.trim().split(/\s+/).length >= 6;
-    return hasSentencePunctuation && hasMultipleWords;
-  }
-
-  if (!looksLikeRealDescription(description)) {
-    // запасной вариант: самый длинный текстовый блок на странице,
-    // который при этом реально похож на описание (см. выше), а не на
-    // обрывок интерфейса.
-    let longest = '';
-    $('div, p').each((_, el) => {
-      const t = $(el).clone().children().remove().end().text().trim();
-      if (looksLikeRealDescription(t) && t.length > longest.length && t.length < 3000) longest = t;
-    });
-    if (longest) description = longest;
-  }
+  const description = extractRealtingDescription($);
 
   const sellerName =
     $('[class*="seller"] [class*="name"]').first().text().trim() ||

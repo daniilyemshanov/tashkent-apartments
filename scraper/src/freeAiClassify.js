@@ -3,6 +3,8 @@
 // скрытых риелторов без затрат на платный Anthropic API.
 // Включается флагом USE_FREE_AI_FOR_OLX_UNCHECKED=true.
 
+import { normalizeDistrict } from './districts.js';
+
 const TIMEOUT_MS = 20000;
 const RATE_LIMIT_COOLDOWN_MS = 60000;
 
@@ -13,13 +15,24 @@ const SYSTEM_PROMPT =
   'Определи по тексту объявления о недвижимости в Ташкенте, кто его разместил: "owner" (частник/собственник) или "agent" (риелтор/агентство/маклер/застройщик). ' +
   'Отвечай СТРОГО одним JSON-объектом без markdown: {"seller_type":"owner"|"agent"}.';
 
-function parseSellerType(text) {
+const SYSTEM_PROMPT_WITH_DISTRICT =
+  'Определи по тексту объявления о недвижимости в Ташкенте: ' +
+  '1) кто разместил: "owner" (частник/собственник) или "agent" (риелтор/агентство/маклер/застройщик); ' +
+  '2) район Ташкента (один из: Алмазарский, Бектемирский, Мирабадский, Мирзо-Улугбекский, Сергелийский, Учтепинский, Чиланзарский, Шайхантахурский, Юнусабадский, Яккасарайский, Янгихаётский, Яшнабадский) или null, если из текста невозможно понять. ' +
+  'Отвечай СТРОГО одним JSON-объектом без markdown: {"seller_type":"owner"|"agent","district":"..."|null}.';
+
+function parseClassificationResponse(text) {
   const cleaned = String(text || '').replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
   const match = cleaned.match(/\{[\s\S]*\}/);
   if (!match) return null;
   try {
     const obj = JSON.parse(match[0]);
-    if (obj?.seller_type === 'owner' || obj?.seller_type === 'agent') return obj.seller_type;
+    if (obj?.seller_type === 'owner' || obj?.seller_type === 'agent') {
+      return {
+        seller_type: obj.seller_type,
+        district: obj?.district ? normalizeDistrict(obj.district) : null,
+      };
+    }
   } catch {
     // ignore
   }
@@ -75,13 +88,18 @@ function handleProviderError(name, model, err) {
 }
 
 /**
- * @returns {Promise<{seller_type:'owner'|'agent'|null, provider:string|null, allRateLimited?:boolean}>}
+ * @returns {Promise<{seller_type:'owner'|'agent'|null, district?:string|null, provider:string|null, allRateLimited?:boolean}>}
  */
-export async function classifyOlxUncheckedWithFreeAi(rawText, sellerName = null, { forceAi = false } = {}) {
+export async function classifyOlxUncheckedWithFreeAi(
+  rawText,
+  sellerName = null,
+  { forceAi = false, needDistrict = false } = {}
+) {
   if (!forceAi && process.env.USE_FREE_AI_FOR_OLX_UNCHECKED !== 'true') {
-    return { seller_type: null, provider: null, allRateLimited: false };
+    return { seller_type: null, district: null, provider: null, allRateLimited: false };
   }
 
+  const systemPrompt = needDistrict ? SYSTEM_PROMPT_WITH_DISTRICT : SYSTEM_PROMPT;
   const userText = `Продавец: ${sellerName || 'не указан'}\n\n${String(rawText || '').slice(0, 1500)}`;
 
   const providers = [];
@@ -99,14 +117,14 @@ export async function classifyOlxUncheckedWithFreeAi(rawText, sellerName = null,
             max_tokens: 512,
             reasoning_effort: 'low',
             messages: [
-              { role: 'system', content: SYSTEM_PROMPT },
+              { role: 'system', content: systemPrompt },
               { role: 'user', content: userText },
             ],
           }
         );
         const choice = data?.choices?.[0];
         const content = choice?.message?.content;
-        const parsed = parseSellerType(content);
+        const parsed = parseClassificationResponse(content);
         if (!parsed) {
           console.warn(`[free-ai] groq (${model}) invalid/empty content (finish=${choice?.finish_reason || '?'}): ${String(content || '').slice(0, 120)}`);
         }
@@ -123,12 +141,12 @@ export async function classifyOlxUncheckedWithFreeAi(rawText, sellerName = null,
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`,
           {},
           {
-            systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+            systemInstruction: { parts: [{ text: systemPrompt }] },
             contents: [{ role: 'user', parts: [{ text: userText }] }],
-            generationConfig: { temperature: 0, maxOutputTokens: 120, responseMimeType: 'application/json' },
+            generationConfig: { temperature: 0, maxOutputTokens: 160, responseMimeType: 'application/json' },
           }
         );
-        return parseSellerType(data?.candidates?.[0]?.content?.parts?.[0]?.text);
+        return parseClassificationResponse(data?.candidates?.[0]?.content?.parts?.[0]?.text);
       },
     });
   }
@@ -143,16 +161,16 @@ export async function classifyOlxUncheckedWithFreeAi(rawText, sellerName = null,
           {
             model,
             temperature: 0,
-            max_tokens: 120,
+            max_tokens: 160,
             messages: [
-              { role: 'system', content: SYSTEM_PROMPT },
+              { role: 'system', content: systemPrompt },
               { role: 'user', content: userText },
             ],
           }
         );
         const choice = data?.choices?.[0];
         const content = choice?.message?.content;
-        const parsed = parseSellerType(content);
+        const parsed = parseClassificationResponse(content);
         if (!parsed) {
           console.warn(`[free-ai] mistral (${model}) invalid/empty content (finish=${choice?.finish_reason || '?'}): ${String(content || '').slice(0, 120)}`);
         }
@@ -172,8 +190,8 @@ export async function classifyOlxUncheckedWithFreeAi(rawText, sellerName = null,
     activeCount++;
     for (const model of p.models) {
       try {
-        const sellerType = await p.call(model);
-        if (sellerType) return { seller_type: sellerType, provider: p.name };
+        const parsed = await p.call(model);
+        if (parsed?.seller_type) return { seller_type: parsed.seller_type, district: parsed.district || null, provider: p.name };
       } catch (err) {
         const outcome = handleProviderError(p.name, model, err);
         if (outcome === 'disabled' || outcome === 'rate_limited') {
@@ -186,6 +204,7 @@ export async function classifyOlxUncheckedWithFreeAi(rawText, sellerName = null,
 
   return {
     seller_type: null,
+    district: null,
     provider: null,
     allRateLimited: sawRateLimit && providers.some((p) => !disabledProviders.has(p.name)),
   };

@@ -1,0 +1,658 @@
+// Определение района Ташкента по станциям метро, ориентирам, массивам, улицам, ЖК и координатам.
+// Используется в run.js как fallback, когда ни явное название района в тексте,
+// ни структурные поля площадки не дали канонического района.
+
+import { readFileSync } from 'node:fs';
+import { normalizeDistrict } from './districts.js';
+
+const DISTRICTS_GEOJSON = JSON.parse(
+  readFileSync(new URL('./data/tashkent_districts.geojson', import.meta.url), 'utf8')
+);
+
+function normalizeText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/['‘’ʻʼ`]/g, '')
+    .replace(/[«»".,/\\()[\]:;!?]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function compilePatterns(phrases) {
+  return phrases.map((phrase) => {
+    const norm = normalizeText(phrase);
+    const body = escapeRegex(norm).replace(/\\-| /g, '[\\s-]+');
+    return new RegExp(`(?:^|[^a-zа-я0-9])${body}(?=$|[^a-zа-я0-9])`, 'i');
+  });
+}
+
+// Исключения, которые имеют приоритет над общим совпадением названия района:
+// - метро «Мирзо Улугбек» и метро «Алмазар/Олмазор» находятся в Чиланзарском районе;
+// - Чиланзарские кварталы 11–15 и 21–26 административно относятся к Учтепинскому району;
+// - «Старый ТашМИ» относится к Яшнабадскому району (в отличие от Нового ТашМИ в Алмазарском).
+const SPECIFIC_OVERRIDES = [
+  {
+    canonical: 'Чиланзарский',
+    patterns: compilePatterns([
+      'метро мирзо улугбек', 'м мирзо улугбек', 'ст м мирзо улугбек', 'metro mirzo ulugbek', 'm mirzo ulugbek',
+      'метро алмазар', 'м алмазар', 'ст м алмазар', 'metro almazar',
+      'метро олмазор', 'м олмазор', 'ст м олмазор', 'metro olmazor',
+    ]),
+  },
+  {
+    canonical: 'Учтепинский',
+    patterns: compilePatterns([
+      'чиланзар 11', 'чиланзар 12', 'чиланзар 13', 'чиланзар 14', 'чиланзар 15',
+      'чиланзар 21', 'чиланзар 22', 'чиланзар 23', 'чиланзар 24', 'чиланзар 25', 'чиланзар 26',
+      'чилонзор 11', 'чилонзор 12', 'чилонзор 13', 'чилонзор 14', 'чилонзор 15',
+      'чилонзор 21', 'чилонзор 22', 'чилонзор 23', 'чилонзор 24', 'чилонзор 25', 'чилонзор 26',
+      'chilonzor 11', 'chilonzor 12', 'chilonzor 13', 'chilonzor 14', 'chilonzor 15',
+      'chilonzor 21', 'chilonzor 22', 'chilonzor 23', 'chilonzor 24', 'chilonzor 25', 'chilonzor 26',
+      '12-й квартал', '12 квартал',
+      'алгоритм 30', 'алгоритм 31', '30 квартал', '31 квартал',
+    ]),
+  },
+  {
+    canonical: 'Янгихаётский',
+    patterns: compilePatterns([
+      'дустлик-2', 'дустлик 2', 'dostlik 2', 'dustlik 2',
+    ]),
+  },
+  {
+    canonical: 'Яшнабадский',
+    patterns: compilePatterns([
+      'старый ташми', 'старого ташми', 'stariy tashmi', 'eski toshmi',
+    ]),
+  },
+];
+
+const DISTRICT_LANDMARKS = [
+  {
+    canonical: 'Чиланзарский',
+    patterns: compilePatterns([
+      // Метро
+      'новза', 'novza', 'хамза', 'xamza', 'hamza',
+      'метро чиланзар', 'м чиланзар', 'метро чилонзор',
+      'бунедкор', 'бунёдкор', 'bunyodkor',
+      'дружба народов', 'халклар дустлиги', 'xalqlar dostligi', 'khalqlar dustligi',
+      'миллий бог', 'milliy bog', 'национальный парк',
+      // Ориентиры, массивы, улицы, ТРЦ, ЖК
+      'мукими', 'мукумий', 'muqimiy',
+      'катартал', 'qatortol', 'katartal',
+      'домбрабад', 'домбробод', 'dombrobod', 'dombrabad',
+      'ипподром', 'абу сахий', 'abu saxiy', 'abu sakhiy',
+      'бек барака', 'bek baraka',
+      'кизил шарк', 'qizil sharq',
+      'актепа', 'октепа', 'oqtepa', 'aktepa',
+      'хирмонтепа', 'xirmontepa',
+      'гафура гуляма', 'парк гафура гуляма',
+      'шухрат', 'shuxrat', 'shuhrat',
+      'алгоритм', 'algoritm',
+      'гулзор', 'gulzor',
+      'наккошлик', 'naqqoshlik',
+      'трц parus', 'тц парус', 'parus', 'integro', 'интегро',
+      'chilonzor residence', 'жк novza', 'жк bunyodkor',
+      'чиланзар г9а', 'г9а', 'квартал е', 'квартал ц', 'чиланзар ц',
+      'чиланзар 1', 'чиланзар 2', 'чиланзар 3', 'чиланзар 4', 'чиланзар 5',
+      'чиланзар 6', 'чиланзар 7', 'чиланзар 8', 'чиланзар 9', 'чиланзар 10',
+      'чиланзар 16', 'чиланзар 17', 'чиланзар 18', 'чиланзар 19', 'чиланзар 20',
+    ]),
+  },
+  {
+    canonical: 'Мирзо-Улугбекский',
+    patterns: compilePatterns([
+      // Метро
+      'буюк ипак йули', 'буйук ипак йули', 'buyuk ipak yoli', 'buyuk ipak yuli',
+      'максим горький', 'максима горького', 'maksim gorkiy', 'м горький', 'м горького',
+      'пушкин', 'пушкина', 'пушкинская', 'pushkin',
+      'хамид алимджан', 'хамида алимджана', 'hamid olimjon', 'xamid olimjon',
+      // Ориентиры, массивы, улицы, вузы, ЖК
+      'дархан', 'darxon', 'darhan',
+      'ц-1', 'ц1', 'ц-2', 'ц2', 'c-1', 'c1', 'c-2', 'c2',
+      'новомосковская', 'novomoskovskaya',
+      'паркентский', 'паркентская', 'паркент', 'parkent',
+      'карасу', 'корасув', 'qorasuv', 'qorasu', 'karasu',
+      'карасу 1', 'карасу 2', 'карасу 3', 'карасу 4', 'карасу 5', 'карасу 6',
+      'ттз', 'ttz', 'ттз 1', 'ттз 2', 'ттз 3', 'ттз 4', 'тракторный',
+      'феруза', 'feruza',
+      'ялангач', 'yalangach',
+      'луначарского', 'луначарский', 'луначарское', 'lunacharskiy',
+      'академгородок', 'высоковольтный', 'северо-восток', 'северо восток',
+      'никитина', 'геофизика', 'ташгрэс', 'tashgres',
+      'салар', 'salar', 'буз-1', 'буз-2', 'бузбазар', 'массив буз',
+      'экопарк', 'ecopark', 'ботанический сад',
+      'сампи', 'sampi', 'инха', 'inha',
+      'шастри', 'shastri', 'аккурган', 'oqqorgon',
+      'parkent avenue', 'nrg mirzo ulugbek', 'assalom dormon yoli', 'дормане йули',
+      'darkhan avenue', 'manhattan', 'regnum plaza', 'kislorod',
+    ]),
+  },
+  {
+    canonical: 'Мирабадский',
+    patterns: compilePatterns([
+      // Метро
+      'ойбек', 'айбек', 'oybek', 'aybek',
+      'минг урик', 'мингурик', 'ming orik', 'ming urik',
+      'космонавтов', 'космонавтлар', 'kosmonavtlar', 'kosmonavtov',
+      'метро ташкент', 'м ташкент', 'metro tashkent', 'metro toshkent', 'северный вокзал',
+      // Ориентиры, массивы, улицы, ЖК
+      'госпитальный', 'госпиталка', 'мирабадский базар', 'gospital',
+      'нукусская', 'улица нукус', 'ул нукус',
+      'шахрисабз', 'shahrisabz',
+      'тараса шевченко', 'шевченко', 'taras shevchenko',
+      'фидокор', 'fidokor', 'чехова', 'chekhov',
+      'ивлева', 'саид барака', 'said baraka',
+      'рисовый', 'рисовый базар', 'рисовой',
+      'узбум', 'uzbum', 'саракулька', 'сарыкулька', 'sarikul',
+      'электроаппарат', 'афрасиаб', 'афросиаб', 'afrosiyob',
+      'цум', 'голубые купола', 'темирйулчилар', 'temiryolchilar',
+      'nrg oybek', 'modera towers', 'mirabad avenue', 'greenwich', 'parkwood', 'баку', 'baku', 'infinity',
+    ]),
+  },
+  {
+    canonical: 'Яккасарайский',
+    patterns: compilePatterns([
+      // Ориентиры, массивы, улицы, ЖК
+      'шота руставели', 'руставели', 'shota rustaveli', 'rustaveli',
+      'бабура', 'бобур', 'бобура', 'bobur', 'babur',
+      'глинка', 'glinka',
+      'кушбеги', 'qushbegi', 'kushbegi',
+      'братские могилы', 'волгоградская',
+      'текстильный', 'текстиль', 'текстилькомбинат', 'таштекстиль',
+      'аэропорт', 'башлык', 'бошлик', 'boshliq',
+      'южный вокзал', 'janubiy vokzal',
+      '8-й роддом', '8 роддом', 'посольство россии',
+      'аския', 'askiya', 'ракат', 'rakat', 'усмон носир', 'usmon nosir',
+      'bobur residence', 'mavera town', 'nukus avenue', 'zarafshan city',
+      'vegas tower', 'qushbegi tower', 'parisien', 'grand mir', 'seoul mun', 'yakkasaroy city',
+    ]),
+  },
+  {
+    canonical: 'Юнусабадский',
+    patterns: compilePatterns([
+      // Метро
+      'бодомзор', 'бадамзар', 'bodomzor', 'badamzar',
+      'минор', 'minor',
+      'шахристан', 'шахристанская', 'shahriston', 'shaxriston', 'хабиб абдуллаев',
+      'туркистон', 'туркестан', 'turkiston', 'turkestan',
+      'юнус раджаби', 'yunus rajabiy',
+      'абдулла кодыри', 'абдуллы кадыри', 'abdulla qodiriy',
+      // Ориентиры, массивы, улицы, ЖК
+      'алайский базар', 'алайский',
+      'ц-4', 'ц4', 'ц-5', 'ц5', 'ц-6', 'ц6', 'c-4', 'c4', 'c-5', 'c5', 'c-6', 'c6',
+      'телебашня', 'телевышка',
+      'мегапланет', 'мега планет', 'megaplanet', 'mega planet',
+      'зенит', 'zenit', 'универсам', 'universam',
+      'уч кахрамон', 'uch qahramon', 'хасанбой', 'hasanboy',
+      'ахмад дониш', 'ahmad donish', 'янгишахар', 'yangishahar', 'богишамол', 'bogishamol',
+      'мойкурган', 'moyqorgon', 'кашгар', 'qashqar',
+      'high town city', 'minor residence', 'yunusabad residence', 'kazakstan', 'akay city',
+    ]),
+  },
+  {
+    canonical: 'Шайхантахурский',
+    patterns: compilePatterns([
+      // Метро
+      'чорсу', 'chorsu',
+      'тинчлик', 'tinchlik',
+      'пахтакор', 'paxtakor',
+      'алишер навои', 'алишера навои', 'alisher navoiy', 'navoiy',
+      'гафур гулям', 'гафура гуляма', 'gafur gulom',
+      'метро беруни', 'м беруни',
+      // Ориентиры, массивы, улицы, ЖК
+      'лабзак', 'labzak',
+      'себзар', 'себзор', 'sebzar', 'sebzor', 'ц-17', 'ц-18', 'ц17', 'ц18',
+      'ц-13', 'ц13', 'ц-14', 'ц14', 'ц-15', 'ц15', 'c-13', 'c13', 'c-14', 'c14', 'c-15', 'c15',
+      'бешагач', 'бешёгоч', 'beshyogoch', 'beshagach',
+      'караташ', 'коратош', 'qoratosh', 'karatash',
+      'кукча', 'kokcha', 'жангох', 'jangoh', 'ибн сино', 'ibn sino',
+      'белтепа', 'beltepa', 'джар-арык', 'джар арык', 'jar ariq',
+      'tashkent city', 'ташкент сити', 'magic city', 'самарканд дарвоза', 'самарканд дарваза', 'samarqand darvoza',
+      'анхор локомотив', 'анхор', 'anhor', 'эски жува', 'eski juva', 'хадра', 'xadra',
+      'nest one', 'boulevard', 'gardens residence', 'piramit tower',
+    ]),
+  },
+  {
+    canonical: 'Учтепинский',
+    patterns: compilePatterns([
+      // Ориентиры, массивы, улицы, ЖК
+      'фархадский базар', 'фархадский', 'фархад', 'farhod', 'farxod',
+      'изза', 'izza',
+      'назарбек', 'nazarbek',
+      'бешкайрагач', 'beshqayragoch',
+      'ватан', 'vatan',
+      'ширин', 'shirin',
+      'урикзор', 'урюкзор', 'orikzor', 'urikzor',
+      'такачи', 'taqachi',
+      'фозилтепа', 'foziltepa',
+      'биродарлик', 'акмал икромов', 'акмаль икрамов',
+      'жк uchtepa', 'жк vatan',
+    ]),
+  },
+  {
+    canonical: 'Яшнабадский',
+    patterns: compilePatterns([
+      // Метро
+      'дустлик', 'dostlik', 'dustlik',
+      'чкалов', 'чкалова', 'chkalov',
+      'машинасозлар', 'машсозлар', 'mashinasozlar',
+      'ташсельмаш', 'tashselmash',
+      'тузель', 'тузель 1', 'тузель 2', 'тузель 3', 'тузель 4', 'tuzel',
+      'олмос', 'olmos', 'технопарк', 'texnopark',
+      // Ориентиры, массивы, улицы, ЖК
+      'авиасозлар', 'aviasozlar',
+      'кадышева', 'kadisheva', 'qadisheva',
+      'лисунова', 'лисунова 1', 'лисунова 2', 'лисунова 3', 'лисунова 4', 'lisunova',
+      'янгиабад', 'янгиобод', 'yangiabad', 'yangiobod',
+      'водоканал', 'олтинтепа', 'oltintepa',
+      'махтумкули', 'maxtumquli', 'mahtumquli',
+      'ашхабад парк', 'парк ашхабад', 'ашхабад',
+      '40 лет победы', '40 лет', 'тапоич', 'tapoich', 'уйсозлар', 'uysozlar',
+      'ахангаранское шоссе', 'ohangaron', 'фергана йули', 'fargona yoli',
+      'nrg park', 'nrg-bi sado', 'sado', 'assalom maxtumquli', 'assalom sohil', 'yashnobod residence', 'parkent plaza',
+    ]),
+  },
+  {
+    canonical: 'Алмазарский',
+    patterns: compilePatterns([
+      // Ориентиры, массивы, улицы, ЖК
+      'каракамыш', 'коракамиш', 'qoraqamish', 'karakamish',
+      'ташми', 'новый ташми', 'toshmi',
+      'медгородок', 'вузгородок', 'шифокорлар', 'shifokorlar',
+      'тансыкбаева', 'тансыкбаев', 'tansiqboyev',
+      'сагбан', 'sagbon',
+      'келес', 'келесская', 'keles',
+      'riviera', 'ривьера',
+      'чигатай', 'chigatoy', 'хаст имам', 'хастимом', 'hast imom',
+      'джами', 'jomi', 'уста ширин', 'usta shirin', 'фароби', 'forobiy',
+      'olmazor business city', 'жк sagbon', 'nrg jomi',
+    ]),
+  },
+  {
+    canonical: 'Янгихаётский',
+    patterns: compilePatterns([
+      // Ориентиры, массивы, ЖК
+      'дустлик-2', 'дустлик 2', 'dostlik 2',
+      'йолдош', 'йулдош', 'yoldosh',
+      'чарогбон', 'charogbon',
+      'хумсан', 'xumsan',
+      'ташкент индекс', 'тошкент индекс', 'tashkent index',
+      'дарё буйи', 'daryo boyi', 'янги турмуш', 'yangi turmush',
+    ]),
+  },
+  {
+    canonical: 'Сергелийский',
+    patterns: compilePatterns([
+      // Метро
+      'чоштепа', 'choshtepa',
+      'бекат 1', 'бекат 2', 'бекат 3', 'бекат 4', 'бекат 5', 'bekat 1', 'bekat 2', 'bekat 3', 'bekat 4', 'bekat 5',
+      'турон', 'turon',
+      'кипчак', 'qipchoq', 'qipchaq',
+      'узгариш', 'ozgarish',
+      // Ориентиры, массивы, ЖК
+      'сергели 1', 'сергели 2', 'сергели 3', 'сергели 4',
+      'сергели 5', 'сергели 6', 'сергели 7', 'сергели 8',
+      'янги сергели', 'yangi sergeli',
+      'ярмарка сергели', 'спутник', 'sputnik', 'строитель', 'курувчилар', 'quruvchilar',
+      'машина базар', 'авторынок сергели', 'ногайкурган', 'ногойкурган',
+      'трц index', 'sergeli residence', 'nrg vatan',
+    ]),
+  },
+  {
+    canonical: 'Бектемирский',
+    patterns: compilePatterns([
+      // Ориентиры, массивы, ТРЦ
+      'водник', 'vodnik',
+      'куйлюк', 'qoyliq', 'kuyluk',
+      'трц compass', 'тц компас', 'компас', 'compass',
+      'фуд сити', 'food city',
+      'рохат', 'rohat',
+      'бинокор', 'binokor',
+      'сувсоз', 'suvsoz',
+      'чашма', 'chashma', 'барданкуль', 'bardankol',
+      'ийк ота', 'iyk ota', 'мажнунтол', 'majnuntol', 'олтинтопган', 'oltintopgan',
+    ]),
+  },
+];
+
+// Приблизительные центроиды 12 районов Ташкента (для fallback по координатам)
+const DISTRICT_CENTROIDS = [
+  { canonical: 'Мирзо-Улугбекский', lat: 41.345, lng: 69.345 },
+  { canonical: 'Юнусабадский', lat: 41.365, lng: 69.285 },
+  { canonical: 'Яккасарайский', lat: 41.28, lng: 69.255 },
+  { canonical: 'Мирабадский', lat: 41.292, lng: 69.285 },
+  { canonical: 'Шайхантахурский', lat: 41.325, lng: 69.235 },
+  { canonical: 'Чиланзарский', lat: 41.275, lng: 69.205 },
+  { canonical: 'Учтепинский', lat: 41.295, lng: 69.165 },
+  { canonical: 'Яшнабадский', lat: 41.3, lng: 69.345 },
+  { canonical: 'Алмазарский', lat: 41.365, lng: 69.215 },
+  { canonical: 'Сергелийский', lat: 41.225, lng: 69.225 },
+  { canonical: 'Янгихаётский', lat: 41.195, lng: 69.21 },
+  { canonical: 'Бектемирский', lat: 41.215, lng: 69.335 },
+];
+
+// Удаляет из description фразы о близости к другим местам («10 минут до ...», «рядом с ...»),
+// чтобы они не давали ложных срабатываний, когда адрес самого объекта не указан.
+function stripProximityPhrases(text) {
+  return String(text || '').replace(
+    /(?:в\s*)?\d+\s*(?:минут\w*|мин\.?)\s*(?:ходьбы|пешком|езды|на\s+\S+)?\s*(?:до|от)\s+[^.!?\n,;]+|(?:рядом\s+с|недалеко\s+от|вблизи(?:\s+от)?)\s+[^.!?\n,;]+/gi,
+    ' '
+  );
+}
+
+function matchFromList(list, text) {
+  const hay = normalizeText(text);
+  if (!hay) return null;
+  for (const { canonical, patterns } of list) {
+    for (const re of patterns) {
+      if (re.test(hay)) return canonical;
+    }
+  }
+  return null;
+}
+
+function detectInField(text) {
+  if (!text) return null;
+  return matchFromList(SPECIFIC_OVERRIDES, text) || normalizeDistrict(text) || matchFromList(DISTRICT_LANDMARKS, text);
+}
+
+/**
+ * Ray-casting проверка попадания точки (lat, lng) внутрь кольца GeoJSON [[lng, lat], ...].
+ */
+export function pointInPolygon(lat, lng, ring) {
+  if (!Array.isArray(ring) || ring.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    const intersect = yi > lat !== yj > lat && lng < ((xj - xi) * (lat - yi)) / (yj - yi) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function pointInPolygonRings(lat, lng, rings) {
+  if (!Array.isArray(rings) || !rings.length || !pointInPolygon(lat, lng, rings[0])) return false;
+  // Исключаем дырки (holes), если есть внутренние кольца
+  for (let i = 1; i < rings.length; i++) {
+    if (pointInPolygon(lat, lng, rings[i])) return false;
+  }
+  return true;
+}
+
+function pointInGeometry(lat, lng, geometry) {
+  if (!geometry) return false;
+  if (geometry.type === 'Polygon') return pointInPolygonRings(lat, lng, geometry.coordinates);
+  if (geometry.type === 'MultiPolygon') {
+    return (geometry.coordinates || []).some((poly) => pointInPolygonRings(lat, lng, poly));
+  }
+  return false;
+}
+
+export function detectByCoords(lat, lng) {
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+  if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return null;
+  if (nLat < 41.15 || nLat > 41.45 || nLng < 69.1 || nLng > 69.45) return null;
+
+  for (const feature of DISTRICTS_GEOJSON.features || []) {
+    if (pointInGeometry(nLat, nLng, feature.geometry)) {
+      const canonical = normalizeDistrict(feature.properties?.name);
+      if (canonical) return canonical;
+    }
+  }
+
+  let best = null;
+  let bestDist = Infinity;
+  for (const c of DISTRICT_CENTROIDS) {
+    const dLat = nLat - c.lat;
+    const dLng = (nLng - c.lng) * 0.75;
+    const dist = dLat * dLat + dLng * dLng;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = c.canonical;
+    }
+  }
+  return normalizeDistrict(best);
+}
+
+/**
+ * Поэтапное определение района Ташкента с приоритетами и защитой от ложных срабатываний:
+ *   1. district_raw и address (самые точные поля)
+ *   2. title
+ *   3. description (без фраз «10 минут до…» / «рядом с…»)
+ *   4. Координаты lat/lng в пределах Ташкента (GeoJSON-полигоны → ближайший центроид)
+ *
+ * @param {{district_raw?:string, address?:string, title?:string, description?:string, lat?:number, lng?:number}} fields
+ * @returns {string|null} каноническое название района или null
+ */
+export function detectDistrict({
+  district_raw = '',
+  address = '',
+  title = '',
+  description = '',
+  lat = null,
+  lng = null,
+} = {}) {
+  for (const field of [district_raw, address, title]) {
+    const found = detectInField(field);
+    if (found) return normalizeDistrict(found);
+  }
+
+  if (description) {
+    const cleanDesc = stripProximityPhrases(description);
+    const fromClean = detectInField(cleanDesc);
+    if (fromClean) return normalizeDistrict(fromClean);
+  }
+
+  return detectByCoords(lat, lng);
+}
+
+// Справочник всех станций метро Ташкента (Чиланзарская, Узбекистанская, Юнусабадская, Кольцевая)
+export const TASHKENT_METRO_STATIONS = [
+  // Чиланзарская линия
+  { name: 'Буюк Ипак Йули', lat: 41.3264, lng: 69.3282, aliases: ['буюк ипак йули', 'максим горький', 'buyuk ipak yoli', 'maksim gorkiy'] },
+  { name: 'Пушкин', lat: 41.3212, lng: 69.3125, aliases: ['пушкин', 'пушкина', 'пушкинская', 'pushkin'] },
+  { name: 'Хамид Алимджан', lat: 41.3173, lng: 69.2951, aliases: ['хамид алимджан', 'хамида алимджана', 'hamid olimjon'] },
+  { name: 'Амир Темур Хиёбони', lat: 41.3121, lng: 69.2825, aliases: ['амир темур хиёбони', 'сквер', 'amir temur xiyoboni'] },
+  { name: 'Мустакиллик Майдони', lat: 41.3114, lng: 69.2704, aliases: ['мустакиллик', 'mustaqillik'] },
+  { name: 'Пахтакор', lat: 41.3137, lng: 69.2591, aliases: ['пахтакор', 'paxtakor'] },
+  { name: 'Дружба Народов', lat: 41.3091, lng: 69.2427, aliases: ['дружба народов', 'халклар дустлиги', 'xalqlar dostligi'] },
+  { name: 'Миллий Бог', lat: 41.3019, lng: 69.2356, aliases: ['миллий бог', 'milliy bog'] },
+  { name: 'Новза', lat: 41.2916, lng: 69.2229, aliases: ['новза', 'хамза', 'novza'] },
+  { name: 'Мирзо Улугбек', lat: 41.2818, lng: 69.2127, aliases: ['метро мирзо улугбек', 'м мирзо улугбек', 'metro mirzo ulugbek'] },
+  { name: 'Чиланзар', lat: 41.2721, lng: 69.2039, aliases: ['метро чиланзар', 'м чиланзар', 'метро чилонзор'] },
+  { name: 'Алмазар', lat: 41.2602, lng: 69.1932, aliases: ['метро алмазар', 'м алмазар', 'метро олмазор', 'metro olmazor'] },
+  { name: 'Чоштепа', lat: 41.2468, lng: 69.1955, aliases: ['чоштепа', 'choshtepa'] },
+  { name: 'Узгариш', lat: 41.2364, lng: 69.2032, aliases: ['узгариш', 'ozgarish'] },
+  { name: 'Сергели', lat: 41.2248, lng: 69.2141, aliases: ['метро сергели', 'м сергели'] },
+  { name: 'Янгихаёт', lat: 41.2131, lng: 69.2179, aliases: ['метро янгихает', 'метро янгихаёт', 'чинор', 'chinor'] },
+  // Узбекистанская линия
+  { name: 'Беруни', lat: 41.3452, lng: 69.2072, aliases: ['беруни', 'беруний', 'beruniy'] },
+  { name: 'Тинчлик', lat: 41.3338, lng: 69.2189, aliases: ['тинчлик', 'tinchlik'] },
+  { name: 'Чорсу', lat: 41.3266, lng: 69.2348, aliases: ['чорсу', 'chorsu'] },
+  { name: 'Гафур Гулям', lat: 41.3237, lng: 69.2471, aliases: ['гафур гулям', 'гафура гуляма', 'gafur gulom'] },
+  { name: 'Алишер Навои', lat: 41.3189, lng: 69.2546, aliases: ['алишер навои', 'алишера навои', 'alisher navoiy'] },
+  { name: 'Узбекистанская', lat: 41.3095, lng: 69.2602, aliases: ['узбекистанская', 'узбекская', 'ozbekiston'] },
+  { name: 'Космонавтов', lat: 41.3036, lng: 69.2654, aliases: ['космонавтов', 'космонавтлар', 'kosmonavtlar'] },
+  { name: 'Ойбек', lat: 41.2981, lng: 69.2772, aliases: ['ойбек', 'айбек', 'oybek'] },
+  { name: 'Ташкент', lat: 41.2923, lng: 69.2869, aliases: ['метро ташкент', 'м ташкент', 'северный вокзал'] },
+  { name: 'Машинасозлар', lat: 41.2974, lng: 69.3081, aliases: ['машинасозлар', 'машсозлар', 'ташсельмаш', 'mashinasozlar'] },
+  { name: 'Дустлик', lat: 41.2917, lng: 69.3227, aliases: ['дустлик', 'чкалов', 'чкалова', 'dostlik', 'chkalov'] },
+  // Юнусабадская линия
+  { name: 'Туркистон', lat: 41.3802, lng: 69.2952, aliases: ['туркистон', 'туркестан', 'turkiston'] },
+  { name: 'Юнусабад', lat: 41.3665, lng: 69.2918, aliases: ['метро юнусабад', 'м юнусабад'] },
+  { name: 'Шахристан', lat: 41.3536, lng: 69.2886, aliases: ['шахристан', 'хабиб абдуллаев', 'shahriston'] },
+  { name: 'Бодомзор', lat: 41.3385, lng: 69.2852, aliases: ['бодомзор', 'бадамзар', 'bodomzor'] },
+  { name: 'Минор', lat: 41.3282, lng: 69.2839, aliases: ['минор', 'minor'] },
+  { name: 'Абдулла Кодыри', lat: 41.3186, lng: 69.2833, aliases: ['абдулла кодыри', 'абдуллы кадыри', 'abdulla qodiriy'] },
+  { name: 'Юнус Раджаби', lat: 41.3132, lng: 69.2827, aliases: ['юнус раджаби', 'yunus rajabiy'] },
+  { name: 'Минг Урик', lat: 41.2989, lng: 69.2775, aliases: ['минг урик', 'мингурик', 'ming orik'] },
+  // Кольцевая (Халка) линия
+  { name: 'Технопарк', lat: 41.2921, lng: 69.3235, aliases: ['технопарк', 'дустлик-2', 'texnopark'] },
+  { name: 'Яшнабад', lat: 41.2832, lng: 69.3422, aliases: ['метро яшнабад', 'авиасозлар метро'] },
+  { name: 'Тузель', lat: 41.2815, lng: 69.3596, aliases: ['метро тузель', 'тузель', 'tuzel'] },
+  { name: 'Олмос', lat: 41.2752, lng: 69.3694, aliases: ['олмос', 'olmos'] },
+  { name: 'Рохат', lat: 41.2584, lng: 69.3653, aliases: ['рохат', 'rohat'] },
+  { name: 'Янгиабад', lat: 41.2512, lng: 69.3446, aliases: ['янгиабад', 'янгиобод', 'yangiabad'] },
+  { name: 'Куйлюк', lat: 41.2391, lng: 69.3292, aliases: ['метро куйлюк', 'куйлюк', 'qoyliq'] },
+  { name: 'Матонат', lat: 41.2279, lng: 69.3075, aliases: ['матонат', 'matonat'] },
+  { name: 'Киёт', lat: 41.2194, lng: 69.2896, aliases: ['киет', 'киёт', 'qiyot'] },
+  { name: 'Толарик', lat: 41.2102, lng: 69.2724, aliases: ['толарик', 'tolariq'] },
+  { name: 'Хонобод', lat: 41.2015, lng: 69.2542, aliases: ['хонобод', 'xonobod'] },
+  { name: 'Курувчилар', lat: 41.1965, lng: 69.2361, aliases: ['курувчилар', 'quruvchilar'] },
+  { name: 'Турон', lat: 41.1992, lng: 69.2185, aliases: ['турон', 'turon'] },
+  { name: 'Кипчак', lat: 41.2054, lng: 69.2121, aliases: ['кипчак', 'qipchoq'] },
+];
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return Math.round(2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
+/**
+ * Ищет ближайшую станцию метро Ташкента в радиусе 1500 м по формуле Haversine.
+ * @returns {{ name: string, distanceMeters: number } | null}
+ */
+export function findNearestMetro(lat, lng, maxDistanceMeters = 1500) {
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+  if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return null;
+  if (nLat < 41.15 || nLat > 41.45 || nLng < 69.1 || nLng > 69.45) return null;
+
+  let best = null;
+  for (const st of TASHKENT_METRO_STATIONS) {
+    const d = haversineMeters(nLat, nLng, st.lat, st.lng);
+    if (d <= maxDistanceMeters && (!best || d < best.distanceMeters)) {
+      best = { name: st.name, distanceMeters: d };
+    }
+  }
+  return best;
+}
+
+// База точных координат ориентиров, массивов, кварталов и ЖК (порядок от более узких к общим)
+const LANDMARK_COORDS = [
+  // ЖК (популярные комплексы)
+  { label: 'ЖК NRG Oybek', lat: 41.2965, lng: 69.2795, aliases: ['nrg oybek'] },
+  { label: 'ЖК NRG Park', lat: 41.3075, lng: 69.3185, aliases: ['nrg park'] },
+  { label: 'ЖК NRG Mirzo Ulugbek', lat: 41.3345, lng: 69.3395, aliases: ['nrg mirzo ulugbek'] },
+  { label: 'ЖК Nest One', lat: 41.3145, lng: 69.2485, aliases: ['nest one'] },
+  { label: 'Tashkent City', lat: 41.3142, lng: 69.2505, aliases: ['tashkent city', 'ташкент сити', 'boulevard', 'gardens residence'] },
+  { label: 'ЖК Modera Towers', lat: 41.2988, lng: 69.2665, aliases: ['modera towers'] },
+  { label: 'ЖК Mirabad Avenue', lat: 41.2932, lng: 69.2742, aliases: ['mirabad avenue'] },
+  { label: 'ЖК Greenwich', lat: 41.2885, lng: 69.2995, aliases: ['greenwich'] },
+  { label: 'ЖК Parkwood', lat: 41.2895, lng: 69.2865, aliases: ['parkwood'] },
+  { label: 'ЖК Vegas Tower', lat: 41.2695, lng: 69.2495, aliases: ['vegas tower'] },
+  { label: 'ЖК Qushbegi Tower', lat: 41.2672, lng: 69.2442, aliases: ['qushbegi tower'] },
+  { label: 'ЖК Mavera Town', lat: 41.2755, lng: 69.2625, aliases: ['mavera town'] },
+  { label: 'ЖК Nukus Avenue', lat: 41.2865, lng: 69.2685, aliases: ['nukus avenue'] },
+  { label: 'ЖК High Town City', lat: 41.3675, lng: 69.2895, aliases: ['high town city'] },
+  { label: 'ЖК Assalom Maxtumquli', lat: 41.3095, lng: 69.3195, aliases: ['assalom maxtumquli'] },
+  { label: 'ЖК Assalom Sohil', lat: 41.2855, lng: 69.3115, aliases: ['assalom sohil'] },
+  { label: 'ЖК Olmazor Business City', lat: 41.3515, lng: 69.2395, aliases: ['olmazor business city'] },
+  { label: 'ЖК Bobur Residence', lat: 41.2825, lng: 69.2545, aliases: ['bobur residence'] },
+  // Массивы и кварталы (конкретные)
+  { label: 'ТТЗ-4', lat: 41.3575, lng: 69.3735, aliases: ['ттз 4', 'ттз-4', 'ttz 4', 'ttz-4'] },
+  { label: 'ТТЗ-2', lat: 41.3525, lng: 69.3665, aliases: ['ттз 2', 'ттз-2', 'ttz 2', 'ttz-2'] },
+  { label: 'ТТЗ-1', lat: 41.3485, lng: 69.3615, aliases: ['ттз 1', 'ттз-1', 'ttz 1', 'ttz-1'] },
+  { label: 'ТТЗ', lat: 41.3535, lng: 69.3675, aliases: ['ттз', 'ttz', 'тракторный'] },
+  { label: 'Карасу-6', lat: 41.3375, lng: 69.3625, aliases: ['карасу 6', 'карасу-6', 'qorasuv 6'] },
+  { label: 'Карасу-4', lat: 41.3345, lng: 69.3575, aliases: ['карасу 4', 'карасу-4', 'qorasuv 4'] },
+  { label: 'Карасу-2', lat: 41.3305, lng: 69.3515, aliases: ['карасу 2', 'карасу-2', 'qorasuv 2'] },
+  { label: 'Карасу-1', lat: 41.3285, lng: 69.3475, aliases: ['карасу 1', 'карасу-1', 'qorasuv 1'] },
+  { label: 'Карасу', lat: 41.3335, lng: 69.3555, aliases: ['карасу', 'корасув', 'qorasuv'] },
+  { label: 'Ц-1', lat: 41.3125, lng: 69.2935, aliases: ['ц-1', 'ц1', 'c-1', 'c1'] },
+  { label: 'Ц-2', lat: 41.3165, lng: 69.2905, aliases: ['ц-2', 'ц2', 'c-2', 'c2'] },
+  { label: 'Ц-4', lat: 41.3185, lng: 69.2815, aliases: ['ц-4', 'ц4', 'c-4', 'c4'] },
+  { label: 'Ц-5', lat: 41.3235, lng: 69.2775, aliases: ['ц-5', 'ц5', 'c-5', 'c5'] },
+  { label: 'Ц-6', lat: 41.3265, lng: 69.2745, aliases: ['ц-6', 'ц6', 'c-6', 'c6'] },
+  { label: 'Ц-13', lat: 41.3225, lng: 69.2615, aliases: ['ц-13', 'ц13', 'c-13', 'c13'] },
+  { label: 'Ц-14', lat: 41.3245, lng: 69.2565, aliases: ['ц-14', 'ц14', 'c-14', 'c14'] },
+  { label: 'Ц-15', lat: 41.3275, lng: 69.2665, aliases: ['ц-15', 'ц15', 'c-15', 'c15'] },
+  { label: 'Каракамыш 2/4', lat: 41.3675, lng: 69.2185, aliases: ['каракамыш 2 4', 'qoraqamish 2 4'] },
+  { label: 'Каракамыш', lat: 41.3645, lng: 69.2155, aliases: ['каракамыш', 'коракамиш', 'qoraqamish'] },
+  { label: 'Лисунова-4', lat: 41.2875, lng: 69.3495, aliases: ['лисунова 4', 'лисунова-4'] },
+  { label: 'Лисунова-2', lat: 41.2905, lng: 69.3435, aliases: ['лисунова 2', 'лисунова-2'] },
+  { label: 'Лисунова', lat: 41.2895, lng: 69.3455, aliases: ['лисунова', 'lisunova', 'авиасозлар', 'кадышева'] },
+  { label: 'Сергели-6', lat: 41.2165, lng: 69.2185, aliases: ['сергели 6', 'сергели-6'] },
+  { label: 'Сергели-5', lat: 41.2195, lng: 69.2155, aliases: ['сергели 5', 'сергели-5'] },
+  { label: 'Спутник', lat: 41.2245, lng: 69.2225, aliases: ['спутник', 'sputnik'] },
+  { label: 'Алгоритм', lat: 41.2635, lng: 69.1585, aliases: ['алгоритм 30', 'алгоритм 31', 'алгоритм', 'algoritm'] },
+  { label: 'Дархан', lat: 41.3185, lng: 69.3025, aliases: ['дархан', 'darxon'] },
+  { label: 'Паркентский', lat: 41.3135, lng: 69.3275, aliases: ['паркентский', 'паркентская', 'паркент', 'parkent'] },
+  { label: 'Госпитальный', lat: 41.2955, lng: 69.2795, aliases: ['госпитальный', 'госпиталка', 'мирабадский базар'] },
+  { label: 'Узбум', lat: 41.2825, lng: 69.2985, aliases: ['узбум', 'uzbum'] },
+  { label: 'Кушбеги', lat: 41.2685, lng: 69.2455, aliases: ['кушбеги', 'qushbegi'] },
+  { label: 'Себзар', lat: 41.3315, lng: 69.2475, aliases: ['себзар', 'себзор', 'sebzar'] },
+  { label: 'Лабзак', lat: 41.3265, lng: 69.2665, aliases: ['лабзак', 'labzak'] },
+  { label: 'Бешагач', lat: 41.3045, lng: 69.2455, aliases: ['бешагач', 'бешёгоч', 'beshyogoch'] },
+  { label: 'Катартал', lat: 41.2825, lng: 69.2055, aliases: ['катартал', 'qatortol'] },
+  { label: 'Фархадский', lat: 41.2885, lng: 69.1815, aliases: ['фархадский', 'фархад', 'farhod'] },
+  { label: 'Ипподром', lat: 41.2485, lng: 69.1685, aliases: ['ипподром', 'абу сахий', 'бек барака'] },
+  { label: 'Водник', lat: 41.2135, lng: 69.3425, aliases: ['водник', 'vodnik'] },
+  { label: 'Шота Руставели', lat: 41.2865, lng: 69.2595, aliases: ['шота руставели', 'руставели', 'rustaveli'] },
+  { label: 'Мегапланет', lat: 41.3672, lng: 69.2912, aliases: ['мегапланет', 'мега планет', 'универсам', 'megaplanet'] },
+  // Станции метро (добавляются автоматически)
+  ...TASHKENT_METRO_STATIONS.map((s) => ({ label: `м. ${s.name}`, lat: s.lat, lng: s.lng, aliases: s.aliases })),
+].map((entry) => ({
+  ...entry,
+  patterns: compilePatterns(entry.aliases),
+}));
+
+/**
+ * Определяет максимально точные координаты для пина на карте:
+ *   1. Координаты с площадки (если в пределах Ташкента) → precision: 'exact'
+ *   2. Ориентир / ЖК / массив / метро из address → title → description → precision: 'landmark'
+ *   3. Центроид района → precision: 'district'
+ *
+ * @returns {{ lat: number, lng: number, precision: 'exact'|'landmark'|'district', matchedLabel: string|null } | null}
+ */
+export function resolvePreciseCoords(listing = {}) {
+  const rawLat = listing.geo_coords?.lat ?? listing.lat;
+  const rawLng = listing.geo_coords?.lng ?? listing.lng;
+  const nLat = Number(rawLat);
+  const nLng = Number(rawLng);
+  if (
+    Number.isFinite(nLat) &&
+    Number.isFinite(nLng) &&
+    nLat >= 41.15 &&
+    nLat <= 41.45 &&
+    nLng >= 69.1 &&
+    nLng <= 69.45
+  ) {
+    return { lat: nLat, lng: nLng, precision: 'exact', matchedLabel: null };
+  }
+
+  const fields = [
+    listing.address || '',
+    listing.title || '',
+    stripProximityPhrases(listing.description || listing.raw_text || ''),
+  ];
+  for (const field of fields) {
+    const hay = normalizeText(field);
+    if (!hay) continue;
+    for (const entry of LANDMARK_COORDS) {
+      if (entry.patterns.some((re) => re.test(hay))) {
+        return { lat: entry.lat, lng: entry.lng, precision: 'landmark', matchedLabel: entry.label };
+      }
+    }
+  }
+
+  const canonical = normalizeDistrict(listing.district);
+  const centroid = DISTRICT_CENTROIDS.find((c) => c.canonical === canonical);
+  if (centroid) {
+    return { lat: centroid.lat, lng: centroid.lng, precision: 'district', matchedLabel: null };
+  }
+  return null;
+}

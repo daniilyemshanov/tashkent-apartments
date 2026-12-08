@@ -23,6 +23,7 @@ import {
 } from './db.js';
 import { classifyOlxUncheckedWithFreeAi } from './freeAiClassify.js';
 import { normalizeDistrict } from './districts.js';
+import { detectDistrict } from './districtDetector.js';
 import { parsePublishedAt } from './publicationDate.js';
 import { parsePrice, toUsd } from './priceParser.js';
 import { cleanAgentBacklog } from './cleanAgentMessages.js';
@@ -578,8 +579,22 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
         phone: null,
       };
       label = { text: 'Скорее всего собственник', kind: 'unchecked' };
+      const preDistrict =
+        normalizeDistrict(rawText) ||
+        normalizeDistrict(item.raw_district) ||
+        detectDistrict({
+          title: item.title,
+          address: item.address || '',
+          district_raw: item.raw_district || null,
+          description: details?.description || rawText,
+          lat: item.geo_coords?.lat ?? null,
+          lng: item.geo_coords?.lng ?? null,
+        });
       if (sourceName === 'olx') {
-        const aiRes = await classifyOlxUncheckedWithFreeAi(rawText, sellerName);
+        const aiRes = await classifyOlxUncheckedWithFreeAi(rawText, sellerName, { needDistrict: !preDistrict });
+        if (aiRes?.district && !preDistrict) {
+          classification.district = normalizeDistrict(aiRes.district);
+        }
         if (aiRes?.seller_type === 'agent') {
           isConfirmedAgent = true;
           classification.seller_type = 'agent';
@@ -623,11 +638,19 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
     //     JSON districtName у OLX, аналогичное поле у Uybor) —
     //     используется, только если продавец вообще не упомянул район
     //     в тексте.
+    const districtRaw = classification.district || item.raw_district || null;
     const district =
       normalizeDistrict(rawText) ||
-      normalizeDistrict(classification.district) ||
-      normalizeDistrict(item.raw_district);
-    const districtRaw = classification.district || item.raw_district || null;
+      normalizeDistrict(item.raw_district) ||
+      detectDistrict({
+        title: item.title,
+        address: item.address || '',
+        district_raw: districtRaw,
+        description: details?.description || rawText,
+        lat: item.geo_coords?.lat ?? null,
+        lng: item.geo_coords?.lng ?? null,
+      }) ||
+      normalizeDistrict(classification.district);
 
     // Числовая цена + валюта — нужны, чтобы бот мог фильтровать по
     // диапазону цены (price остаётся текстом для отображения как есть).

@@ -2,6 +2,7 @@ import TelegramBot from 'node-telegram-bot-api';
 import { getTopicId, getExtraMessageIds, checkAndRecordAlertCooldown } from './db.js';
 import { getDistrictCoords } from './geo.js';
 import { coordsCaption } from './geoCoords.js';
+import { resolvePreciseCoords } from './districtDetector.js';
 import { buildPostCaption, collectPhotos } from './postFormat.js';
 import { cleanPhoto, cleanPhotos } from './imageClean.js';
 
@@ -273,17 +274,26 @@ async function sendListingPost(targetChatId, listing, extraOpts, buttons) {
   // текстовое сообщение с теми же кнопками.
   const markup = { inline_keyboard: buttons };
   let control = null;
-  // Точка со страницы объявления (если площадка её отдала) точнее центра района
-  const exact = listing.geo_coords && Number.isFinite(listing.geo_coords.lat) && Number.isFinite(listing.geo_coords.lng) ? listing.geo_coords : null;
-  const coords = exact ? [exact.lat, exact.lng] : getDistrictCoords(listing.district);
+  const resolved = resolvePreciseCoords(listing);
+  const fallbackCoords = !resolved ? getDistrictCoords(listing.district) : null;
+  const coords = resolved ? [resolved.lat, resolved.lng] : fallbackCoords;
   if (coords) {
+    const districtLabel = listing.district || 'Ташкент';
+    let venueTitle = `📍 ${districtLabel}`;
+    let venueAddress = 'примерно, на месте уточним';
+    if (resolved?.precision === 'exact') {
+      venueAddress = listing.address || (listing.geo_coords ? coordsCaption(listing.geo_coords) : 'точная точка из объявления');
+    } else if (resolved?.precision === 'landmark' && resolved.matchedLabel) {
+      venueTitle = `📍 ${districtLabel} · ${resolved.matchedLabel}`;
+      venueAddress = `ориентир: ${resolved.matchedLabel} (примерно)`;
+    }
     try {
       control = await bot.sendVenue(
         targetChatId,
         coords[0],
         coords[1],
-        `📍 ${listing.district}`,
-        exact ? coordsCaption(exact) : 'примерно, на месте уточним',
+        venueTitle,
+        venueAddress,
         { reply_markup: markup, ...extraOpts }
       );
     } catch (err) {
@@ -411,21 +421,40 @@ export async function notifyToTopicGroup(listing) {
  * это стало сохраняться. Для более старых сообщений id не известен,
  * автоматически удалить нечем.
  */
-export async function deleteTelegramMessage(chatId, messageId) {
+const UNRECOVERABLE_DELETE_RE = /message can't be deleted|message to delete not found/i;
+
+export async function deleteTelegramMessage(chatId, messageId, { allowUnrecoverable = false } = {}) {
   if (!bot || !chatId || !messageId) return false;
+  let unrecoverable = false;
   try {
     // Пост-формат: кроме сообщения с кнопками есть ещё фото альбома.
     const extraIds = await getExtraMessageIds(chatId, messageId);
+    let albumWarned = false;
     for (const extraId of extraIds) {
       try {
         await bot.deleteMessage(chatId, extraId);
       } catch (err) {
-        console.warn(`Не удалось удалить сообщение альбома ${extraId}:`, err.message);
+        if (UNRECOVERABLE_DELETE_RE.test(err.message)) {
+          unrecoverable = true;
+          if (!albumWarned) {
+            console.warn(`Альбом сообщения ${messageId} в чате ${chatId} недоступен для удаления (${extraIds.length} фото): ${err.message}`);
+            albumWarned = true;
+          }
+          if (/message can't be deleted/i.test(err.message)) break;
+        } else if (!albumWarned) {
+          console.warn(`Не удалось удалить сообщение альбома ${extraId}:`, err.message);
+          albumWarned = true;
+        }
       }
     }
     await bot.deleteMessage(chatId, messageId);
     return true;
   } catch (err) {
+    if (UNRECOVERABLE_DELETE_RE.test(err.message)) {
+      unrecoverable = true;
+      console.warn(`Сообщение ${messageId} в чате ${chatId} уже недоступно для удаления: ${err.message}`);
+      return allowUnrecoverable && unrecoverable;
+    }
     console.error(`Не удалось удалить сообщение ${messageId} в чате ${chatId}:`, err.message);
     return false;
   }
