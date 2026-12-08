@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { detectDistrict, detectByCoords, pointInPolygon, findNearestMetro, resolvePreciseCoords, normalizeUzGeoText } from './districtDetector.js';
+import { detectDistrict, detectByCoords, detectTashkentRegion, pointInPolygon, findNearestMetro, resolvePreciseCoords, normalizeUzGeoText } from './districtDetector.js';
 import { DISTRICTS, normalizeDistrict } from './districts.js';
 
 test('detectDistrict resolves all 12 Tashkent districts by metro stations (RU + UZ)', () => {
@@ -192,4 +192,29 @@ test('normalizeUzGeoText and Uzbek LAT/CYR + declensions work for detectDistrict
   });
   assert.equal(chilonzorMetroUz.precision, 'landmark');
   assert.equal(chilonzorMetroUz.matchedLabel, 'м. Чиланзар');
+});
+
+test('detectTashkentRegion flags region towns (Nurafshon, Chirchiq, Yangiyul) and prevents snapping to Sergeli', () => {
+  // Нурафшон (Тошкент вилояти) даже с координатами на юге (41.16, 69.25) не должен улетать в Сергели
+  const nurafshon = {
+    title: 'Нурафшон шаҳрида 3 хонали уй сотилади',
+    address: 'Тошкент вилояти, Нурафшон',
+    lat: 41.16,
+    lng: 69.25,
+  };
+  assert.deepEqual(detectTashkentRegion(nurafshon), { isRegionOnly: true, regionLabel: 'Ташкентская область' });
+  assert.equal(detectDistrict(nurafshon), null);
+
+  // Другие города области: Чирчик, Янгиюль, Кибрай
+  assert.equal(detectTashkentRegion({ title: 'Chirchiq shahrida 2 xonali kvartira' }).isRegionOnly, true);
+  assert.equal(detectTashkentRegion({ address: 'Ташкентская область, г. Янгиюль' }).isRegionOnly, true);
+  assert.equal(detectTashkentRegion({ title: 'Кибрай, продаётся дом' }).isRegionOnly, true);
+
+  // А если координаты реально внутри полигона Ташкента (напр. ул. Нурафшон в Алмазарском/Шайхантахурском) — это город
+  const insideCity = detectTashkentRegion({
+    address: 'ул. Нурафшон',
+    lat: 41.33,
+    lng: 69.23,
+  });
+  assert.deepEqual(insideCity, { isRegionOnly: false, regionLabel: null });
 });

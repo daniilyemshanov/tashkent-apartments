@@ -23,7 +23,7 @@ import {
 } from './db.js';
 import { classifyOlxUncheckedWithFreeAi } from './freeAiClassify.js';
 import { normalizeDistrict } from './districts.js';
-import { detectDistrict } from './districtDetector.js';
+import { detectDistrict, detectTashkentRegion } from './districtDetector.js';
 import { parsePublishedAt } from './publicationDate.js';
 import { parsePrice, toUsd } from './priceParser.js';
 import { cleanAgentBacklog } from './cleanAgentMessages.js';
@@ -639,18 +639,31 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
     //     используется, только если продавец вообще не упомянул район
     //     в тексте.
     const districtRaw = classification.district || item.raw_district || null;
-    const district =
-      normalizeDistrict(rawText) ||
-      normalizeDistrict(item.raw_district) ||
-      detectDistrict({
-        title: item.title,
-        address: item.address || '',
-        district_raw: districtRaw,
-        description: details?.description || rawText,
-        lat: item.geo_coords?.lat ?? null,
-        lng: item.geo_coords?.lng ?? null,
-      }) ||
-      normalizeDistrict(classification.district);
+    const regionInfo = detectTashkentRegion({
+      title: item.title,
+      address: item.address || '',
+      district_raw: districtRaw,
+      description: details?.description || rawText,
+      lat: item.geo_coords?.lat ?? null,
+      lng: item.geo_coords?.lng ?? null,
+    });
+    if (regionInfo.isRegionOnly && process.env.ALLOW_TASHKENT_REGION !== 'true') {
+      console.log(`⏭️ [${sourceName}] пропуск объекта из Ташкентской области: ${item.title}`);
+      continue;
+    }
+    const district = regionInfo.isRegionOnly
+      ? null
+      : normalizeDistrict(rawText) ||
+        normalizeDistrict(item.raw_district) ||
+        detectDistrict({
+          title: item.title,
+          address: item.address || '',
+          district_raw: districtRaw,
+          description: details?.description || rawText,
+          lat: item.geo_coords?.lat ?? null,
+          lng: item.geo_coords?.lng ?? null,
+        }) ||
+        normalizeDistrict(classification.district);
 
     // Числовая цена + валюта — нужны, чтобы бот мог фильтровать по
     // диапазону цены (price остаётся текстом для отображения как есть).

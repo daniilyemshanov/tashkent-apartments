@@ -145,3 +145,26 @@ test('buildPostCaption formats Uzbek student rent listing with price range, Mo\'
   assert.ok(caption.includes('📝 есть свободные места'));
   assert.ok(caption.length <= 1024);
 });
+
+test('cleanDescription normalizes ALL CAPS, removes decorative spam, and falls back to structured summary on dense UZ text', () => {
+  const cleaned = cleanDescription({
+    raw_text: '*** === СРОЧНО ПРОДАЕТСЯ КВАРТИРА В ЖК NRG OYBEK!!! 🔥🔥🔥 --- ОТЛИЧНЫЙ РЕМОНТ!!!',
+  });
+  assert.ok(!cleaned.includes('***'));
+  assert.ok(!cleaned.includes('==='));
+  assert.ok(!cleaned.includes('🔥🔥🔥'));
+  assert.ok(cleaned.includes('Срочно продается квартира в ЖК NRG'));
+
+  // Плотный непереведённый узбекский текст → аккуратная выжимка ключевых фактов на русском
+  const denseUz =
+    "Ushbu xonadon barcha zamonaviy talablarga javob beradigan hududda joylashgan bo'lgani uchun oilalar bilan yashash kerak emas hamda hujjatlari qilingan.";
+  const summary = translateUzDescription(denseUz, {
+    deal_type: 'sale',
+    property_type: 'apartment',
+    rooms: 3,
+    district: 'Юнусабадский',
+    title: '3-комн квартира',
+    raw_text: denseUz,
+  });
+  assert.ok(summary.startsWith('Продаётся 3-комн. квартира. Локация: Юнусабадский.'));
+});

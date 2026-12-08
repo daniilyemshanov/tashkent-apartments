@@ -1,5 +1,14 @@
 import axios from 'axios';
-import sharp from 'sharp';
+
+let sharpLoader = null;
+async function getSharp() {
+  if (!sharpLoader) {
+    sharpLoader = import('sharp')
+      .then((m) => m.default)
+      .catch(() => null);
+  }
+  return sharpLoader;
+}
 
 // ───────────── настройки (через env) ─────────────
 // Водяной знак OLX стоит в правом нижнем углу: срезаем нижние ~9% кадра.
@@ -9,9 +18,9 @@ const ENHANCE = process.env.PHOTO_ENHANCE !== '0';
 // PHOTO_ENHANCE_ALL=0 — улучшать только OLX (по умолчанию улучшаем все сайты).
 const ENHANCE_ALL = process.env.PHOTO_ENHANCE_ALL !== '0';
 const MIN_WIDTH = Number(process.env.PHOTO_MIN_WIDTH || 1280); // апскейл мелких фото до этой ширины
-const MAX_WIDTH = Number(process.env.PHOTO_MAX_WIDTH || 1600); // большие фото уменьшаем (скорость, лимиты Telegram)
+const MAX_SIDE = Number(process.env.PHOTO_MAX_SIDE || process.env.PHOTO_MAX_WIDTH || 1800); // длинная сторона до 1800px (скорость, лимиты Telegram)
 const MAX_UPSCALE = 2.5;
-const JPEG_QUALITY = Number(process.env.PHOTO_JPEG_QUALITY || 92);
+const JPEG_QUALITY = Number(process.env.PHOTO_JPEG_QUALITY || 88);
 
 // Сила эффекта: 1 = «средний» режим (подобран по тестовому фото). 0.5 — мягче, 1.4 — сильнее.
 const STRENGTH = Number(process.env.PHOTO_ENHANCE_STRENGTH || 1);
@@ -86,10 +95,10 @@ function buildToneLut(raw, wb) {
 }
 
 /** Полное улучшение: баланс белого → тон → насыщенность → локальный контраст → резкость. */
-async function enhance(src, { upscaleTo, maxWidth }) {
+async function enhance(sharp, src, { upscaleTo, maxSide }) {
   let pipe = sharp(src).rotate().removeAlpha();
   if (upscaleTo) pipe = pipe.resize({ width: upscaleTo, kernel: 'lanczos3' });
-  else if (maxWidth) pipe = pipe.resize({ width: maxWidth, withoutEnlargement: true });
+  else if (maxSide) pipe = pipe.resize({ width: maxSide, height: maxSide, fit: 'inside', withoutEnlargement: true });
 
   const { data: raw, info } = await pipe.raw().toBuffer({ resolveWithObject: true });
   const { width, height } = info;
@@ -121,6 +130,42 @@ async function enhance(src, { upscaleTo, maxWidth }) {
 }
 
 /**
+ * Обрабатывает буфер изображения: (для OLX) безопасно после rotate() срезает нижние ~9%,
+ * затем выполняет лёгкую нормализацию контраста/яркости/резкости и сжатие в JPEG.
+ * При любой ошибке возвращает исходный буфер без падения.
+ */
+export async function enhancePhotoBuffer(data, { isOlx = false } = {}) {
+  try {
+    const sharp = await getSharp();
+    if (!sharp) return data;
+
+    const rotated = await sharp(data).rotate().toBuffer({ resolveWithObject: true });
+    const { width, height } = rotated.info;
+    if (!width || !height) return data;
+
+    let src = rotated.data;
+    if (isOlx && height > 20) {
+      src = await sharp(src)
+        .extract({ left: 0, top: 0, width, height: Math.floor(height * (1 - CROP_BOTTOM_RATIO)) })
+        .toBuffer();
+    }
+
+    if (!ENHANCE) {
+      return await sharp(src)
+        .resize({ width: MAX_SIDE, height: MAX_SIDE, fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality: JPEG_QUALITY, mozjpeg: true })
+        .toBuffer();
+    }
+
+    const upscaleTo = width < MIN_WIDTH ? Math.min(MIN_WIDTH, Math.round(width * MAX_UPSCALE)) : 0;
+    return await enhance(sharp, src, { upscaleTo, maxSide: MAX_SIDE });
+  } catch (err) {
+    console.warn(`[enhancePhotoBuffer] fallback на исходный буфер: ${err.message}`);
+    return data;
+  }
+}
+
+/**
  * Скачивает фото, (для OLX) срезает водяной знак, улучшает.
  * При любой ошибке возвращает исходный URL, чтобы отправка в Telegram не ломалась.
  *
@@ -132,29 +177,19 @@ export async function cleanPhoto(url) {
   if (!olx && !(ENHANCE && ENHANCE_ALL)) return url;
 
   try {
+    const sharp = await getSharp();
+    if (!sharp) return url;
+
     const { data } = await axios.get(url, {
       responseType: 'arraybuffer',
       timeout: 15000,
       headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Chrome/120.0)' },
     });
 
-    const { width, height } = await sharp(data).metadata();
-    if (!width || !height) return url;
+    const meta = await sharp(data).metadata();
+    if (!meta?.width || !meta?.height) return url;
 
-    // 1. Обрезка водяного знака (только OLX)
-    let src = data;
-    if (olx) {
-      src = await sharp(data)
-        .rotate()
-        .extract({ left: 0, top: 0, width, height: Math.floor(height * (1 - CROP_BOTTOM_RATIO)) })
-        .toBuffer();
-    }
-
-    if (!ENHANCE) return await sharp(src).jpeg({ quality: JPEG_QUALITY, mozjpeg: true }).toBuffer();
-
-    // 2. Улучшение
-    const upscaleTo = width < MIN_WIDTH ? Math.min(MIN_WIDTH, Math.round(width * MAX_UPSCALE)) : 0;
-    return await enhance(src, { upscaleTo, maxWidth: MAX_WIDTH });
+    return await enhancePhotoBuffer(data, { isOlx: olx });
   } catch (err) {
     console.warn(`[cleanPhoto] не удалось обработать ${url}: ${err.message}`);
     return url;

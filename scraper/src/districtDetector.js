@@ -425,18 +425,91 @@ function pointInGeometry(lat, lng, geometry) {
   return false;
 }
 
-export function detectByCoords(lat, lng) {
+const REGION_MARKER_PATTERNS = compilePatterns([
+  'ташкентская область', 'тошкент вилояти', 'toshkent viloyati', 'toshkent vil',
+  'таш обл', 'вилоят', 'область',
+]);
+
+const REGION_TOWN_PATTERNS = compilePatterns([
+  'нурафшон', 'nurafshon', 'туйтепа', 'тўйтепа', 'той-тепа', 'той тепа', 'toytepa',
+  'чирчик', 'чирчиқ', 'chirchiq',
+  'ангрен', 'ангран', 'angren',
+  'алмалык', 'олмалик', 'олмалиқ', 'olmaliq',
+  'янгиюль', 'янгийул', 'янгийўл', 'yangiyol', 'yangiyul',
+  'кибрай', 'қибрай', 'qibray',
+  'газалкент', 'ғазалкент', 'gazalkent',
+  'бостанлык', 'бўстонлиқ', 'bostanliq', 'bostonliq',
+  'зангиата', 'зангёота', 'зангиота', 'zangiota',
+  'уртачирчик', 'ўртачирчиқ', 'ortachirchiq',
+  'юкоричирчик', 'юқоричирчиқ', 'yuqorichirchiq',
+  'куйичирчик', 'қуйичирчиқ', 'quyi-chirchiq', 'quyichirchiq',
+  'аккурган', 'оққўрғон', 'oqqorgon',
+  'пискент', 'piskent',
+  'бекабад', 'бекобод', 'bekobod', 'bekabad',
+  'паркент тумани', 'паркентский район', 'город паркент', 'parkent shahri', 'parkent tumani',
+]);
+
+export function pointInTashkentPolygons(lat, lng) {
   const nLat = Number(lat);
   const nLng = Number(lng);
   if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return null;
-  if (nLat < 41.15 || nLat > 41.45 || nLng < 69.1 || nLng > 69.45) return null;
-
   for (const feature of DISTRICTS_GEOJSON.features || []) {
     if (pointInGeometry(nLat, nLng, feature.geometry)) {
       const canonical = normalizeDistrict(feature.properties?.name);
       if (canonical) return canonical;
     }
   }
+  return null;
+}
+
+/**
+ * Определяет, относится ли объявление к Ташкентской области (а не к городу Ташкенту).
+ * Если координаты попадают внутрь одного из 12 полигонов города Ташкента, возвращает isRegionOnly: false.
+ *
+ * @returns {{ isRegionOnly: boolean, regionLabel: string | null }}
+ */
+export function detectTashkentRegion({
+  district_raw = '',
+  address = '',
+  title = '',
+  description = '',
+  lat = null,
+  lng = null,
+} = {}) {
+  if (pointInTashkentPolygons(lat, lng)) {
+    return { isRegionOnly: false, regionLabel: null };
+  }
+
+  const fields = [district_raw, address, title, stripProximityPhrases(description)];
+  for (const f of fields) {
+    if (!f) continue;
+    if (matchFromList([{ canonical: 'region', patterns: REGION_MARKER_PATTERNS }], f)) {
+      return { isRegionOnly: true, regionLabel: 'Ташкентская область' };
+    }
+  }
+
+  // Если городские районы Ташкента не найдены в адресных полях, проверяем города/районы области
+  const hasCityDistrict = [district_raw, address, title].some((f) => Boolean(detectInField(f)));
+  if (!hasCityDistrict) {
+    for (const f of fields) {
+      if (!f) continue;
+      if (matchFromList([{ canonical: 'region', patterns: REGION_TOWN_PATTERNS }], f)) {
+        return { isRegionOnly: true, regionLabel: 'Ташкентская область' };
+      }
+    }
+  }
+
+  return { isRegionOnly: false, regionLabel: null };
+}
+
+export function detectByCoords(lat, lng) {
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+  if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return null;
+  if (nLat < 41.15 || nLat > 41.45 || nLng < 69.1 || nLng > 69.45) return null;
+
+  const inPoly = pointInTashkentPolygons(nLat, nLng);
+  if (inPoly) return inPoly;
 
   let best = null;
   let bestDist = Infinity;
@@ -456,8 +529,9 @@ export function detectByCoords(lat, lng) {
  * Поэтапное определение района Ташкента с приоритетами и защитой от ложных срабатываний:
  *   1. district_raw и address (самые точные поля)
  *   2. title
- *   3. description (без фраз «10 минут до…» / «рядом с…»)
- *   4. Координаты lat/lng в пределах Ташкента (GeoJSON-полигоны → ближайший центроид)
+ *   3. Защита от Ташкентской области (не притягиваем область к ближайшему центроиду города)
+ *   4. description (без фраз «10 минут до…» / «рядом с…»)
+ *   5. Координаты lat/lng в пределах Ташкента (GeoJSON-полигоны → ближайший центроид)
  *
  * @param {{district_raw?:string, address?:string, title?:string, description?:string, lat?:number, lng?:number}} fields
  * @returns {string|null} каноническое название района или null
@@ -474,6 +548,9 @@ export function detectDistrict({
     const found = detectInField(field);
     if (found) return normalizeDistrict(found);
   }
+
+  const region = detectTashkentRegion({ district_raw, address, title, description, lat, lng });
+  if (region.isRegionOnly) return null;
 
   if (description) {
     const cleanDesc = stripProximityPhrases(description);

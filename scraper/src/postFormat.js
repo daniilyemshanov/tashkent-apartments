@@ -416,6 +416,7 @@ export function extractLandmarkHint(text) {
 
 const UZ_PHRASE_MAP = [
   [/talaba\s+qizlar\s+uchun|талаба\s+қизлар\s+учун/gi, 'для студенток'],
+  [/ishlaydigan\s+qizlar\s+uchun|ишлайдиган\s+қизлар\s+учун/gi, 'для работающих девушек'],
   [/talabalar\s+uchun|талабалар\s+учун/gi, 'для студентов'],
   [/oilaga|оилага/gi, 'для семьи'],
   [/ijaraga\s+beriladi|ижарага\s+берилади/gi, 'сдаётся в аренду'],
@@ -426,6 +427,10 @@ const UZ_PHRASE_MAP = [
   [/hamma\s+sharoitlar\s+bor|barcha\s+sharoitlar\s+bor|ҳамма\s+шароитлар\s+бор/gi, 'все удобства есть'],
   [/sharoitlari\s+bor|sharoiti\s+yaxshi|шароити\s+яхши/gi, 'хорошие условия'],
   [/hamma\s+jihozlari\s+bilan|jihozlangan|жиҳозланган/gi, 'с мебелью и техникой'],
+  [/kir\s+yuvish\s+mashinasi|кир\s+ювиш\s+машинаси/gi, 'стиральная машина'],
+  [/muzlatgich|музлатгич/gi, 'холодильник'],
+  [/konditsioner|кондиционер/gi, 'кондиционер'],
+  [/yangi\s+bino|янги\s+бино/gi, 'новостройка'],
   [/yangi\s+ta['’`ʻ]?mir|yangi\s+remont|янги\s+таъмир/gi, 'свежий ремонт'],
   [/evro\s*remont|yevro\s*remont/gi, 'евроремонт'],
   [/kelishamiz|келишамиз/gi, 'торг уместен'],
@@ -433,25 +438,57 @@ const UZ_PHRASE_MAP = [
   [/metroga\s+yaqin|metro\s+yonida|метрога\s+яқин/gi, 'рядом с метро'],
   [/mo['’`ʻ]?ljal|мўлжал/gi, 'ориентир'],
   [/mahalla(?:si|da)?|маҳалла(?:си|да)?/gi, 'махалля'],
+  [/hujjatlari\s+tayyor|ҳужжатлари\s+тайёр/gi, 'документы готовы'],
+  [/kadastr|кадастр/gi, 'кадастр'],
   [/sotiladi|сотилади/gi, 'продаётся'],
   [/(\d+)\s*xonali|(\d+)\s*хонали/gi, '$1-комн.'],
   [/kvartira/gi, 'квартира'],
   [/qavat|қават/gi, 'этаж'],
-  [/(\d+(?:[.,]\d+)?)\s*(?:ming|минг)\b/gi, '$1 тыс.'],
-  [/(\d+(?:[.,]\d+)?)\s*(?:million|mln|миллион)\b/gi, '$1 млн'],
-  [/so['’`ʻ]?m|сўм/gi, 'сум'],
+  [/(\d+(?:[.,]\d+)?)\s*(?:ming|минг)(?=\s|$|[.,;!])/gi, '$1 тыс.'],
+  [/(\d+(?:[.,]\d+)?)\s*(?:million|mln|миллион)(?=\s|$|[.,;!])/gi, '$1 млн'],
+  [/so['’`ʻ]?m(?=\s|$|[.,;!])|сўм(?=\s|$|[.,;!])/gi, 'сум'],
 ];
+
+const UZ_UNTRANSLATED_RE =
+  /(?:^|\s)(?:uchun|bilan|joylashgan|qilingan|bo['’`ʻ]?lgan|kerak|emas|hamda|учун|билан|бўлган|жойлашган|қилинган|керак|эмас|ҳамда)(?=\s|$|[.,;!])/gi;
+
+function buildStructuredSummary(listing) {
+  const combined = `${listing.title || ''}\n${listing.raw_text || ''}`;
+  const parts = [];
+  const deal = listing.deal_type === 'rent' ? 'Сдаётся' : 'Продаётся';
+  const rentInfo = listing.deal_type === 'rent' ? detectRentFormat(combined) : { isBedspace: false, audience: null };
+  if (rentInfo.isBedspace) {
+    parts.push(`${deal} койко-место${rentInfo.audience ? ` (${rentInfo.audience})` : ''}.`);
+  } else {
+    const typeWord = listing.property_type === 'house' ? 'дом' : listing.property_type === 'commercial' ? 'коммерция' : 'квартира';
+    parts.push(`${deal} ${listing.rooms ? `${listing.rooms}-комн. ` : ''}${typeWord}.`);
+  }
+  const hint = extractLandmarkHint(combined);
+  if (listing.district || hint) {
+    parts.push(`Локация: ${[listing.district, hint].filter(Boolean).join(', ')}.`);
+  }
+  const specs = extractCompactSpecs(listing);
+  if (specs.length) parts.push(`Детали: ${specs.join(', ')}.`);
+  return parts.join(' ');
+}
 
 /**
  * Безопасный словарный перевод частых узбекских риелторских фраз на русский (без внешних API).
+ * Если после перевода остаётся слишком много непереведённых узбекских служебных слов,
+ * возвращает аккуратную структурированную выжимку ключевых фактов на русском.
  */
-export function translateUzDescription(text) {
+export function translateUzDescription(text, listing = null) {
   let out = String(text || '');
   if (!out) return '';
   for (const [re, rep] of UZ_PHRASE_MAP) {
     out = out.replace(re, rep);
   }
-  return out.replace(/\s{2,}/g, ' ').trim();
+  out = out.replace(/\s{2,}/g, ' ').trim();
+  const untranslatedMatches = out.match(UZ_UNTRANSLATED_RE) || [];
+  if (listing && untranslatedMatches.length >= 4) {
+    return buildStructuredSummary(listing);
+  }
+  return out;
 }
 
 function toUsdApprox(value, currency) {
@@ -475,9 +512,43 @@ function formatPublished(publishedAt) {
   return `${dd}.${mm}`;
 }
 
+const PRESERVED_ACRONYMS = new Set([
+  'ЖК', 'ТТЗ', 'МФЦ', 'ТЦ', 'ТРЦ', 'УЗБ', 'USD', 'UZS', 'NRG', 'INHA', 'WIUT',
+  'TATU', 'ТУИТ', 'ТашМИ', 'МКАД', 'ТКАД', 'OLX', 'ЦУМ', 'ГУМ', 'ВУЗ', 'СВЧ', 'ТВ',
+]);
+
+function fixAllCaps(text) {
+  const letters = (text.match(/[А-ЯЁа-яёA-Za-z]/g) || []).length;
+  const upper = (text.match(/[А-ЯЁA-Z]/g) || []).length;
+  if (letters >= 12 && upper / letters >= 0.65) {
+    let normalized = text
+      .toLowerCase()
+      .replace(/(^|[.!?]\s+)([а-яёa-z])/g, (_, p, ch) => p + ch.toUpperCase());
+    for (const acr of PRESERVED_ACRONYMS) {
+      normalized = normalized.replace(new RegExp(`(^|[^а-яёa-z])${acr.toLowerCase()}(?=$|[^а-яёa-z])`, 'gi'), `$1${acr}`);
+    }
+    return normalized;
+  }
+  // Точечно приводим отдельные длинные КАПС-слова (не аббревиатуры) к обычному регистру
+  return text.replace(/(^|\s)([А-ЯЁA-Z]{5,})(?=$|\s|[.,;!?])/g, (full, pre, word) =>
+    PRESERVED_ACRONYMS.has(word) ? full : `${pre}${word.toLowerCase()}`
+  );
+}
+
+function formatDescriptionParagraphs(text) {
+  if (!text || text.length <= 180) return text;
+  const sentences = text.split(/(?<=[.!?])\s+/).filter(Boolean);
+  if (sentences.length < 3) return text;
+  const paragraphs = [];
+  for (let i = 0; i < sentences.length; i += 2) {
+    paragraphs.push(sentences.slice(i, i + 2).join(' '));
+  }
+  return paragraphs.slice(0, 3).join('\n');
+}
+
 /**
  * Чистит описание с площадки для вставки в пост: убирает название,
- * ссылки, телефоны, хештеги и лишние пробелы/переносы.
+ * ссылки, телефоны, хештеги, КАПС, декоративный спам и лишние пробелы/переносы.
  */
 export function cleanDescription(listing) {
   let text = String(listing.raw_text || '');
@@ -491,6 +562,9 @@ export function cleanDescription(listing) {
     .replace(/(?:\+?\d[\d\s().-]{7,}\d)/g, ' ') // телефоны
     .replace(/#[\p{L}\d_]+/gu, ' ')
     .replace(/^\s*Описание\s*/i, '')
+    .replace(/[*=_~•]{2,}|-{3,}/g, ' ') // декоративные разделители ***, ===, ---
+    .replace(/([\p{Emoji_Presentation}\p{Extended_Pictographic}])(?:\s*\1)+/gu, '$1') // гирлянды эмодзи
+    .replace(/([!?])\1+/g, '$1')
     .replace(/[ \t]+/g, ' ')
     .replace(/\s*\n\s*/g, ' ')
     .replace(/\s{2,}/g, ' ')
@@ -504,7 +578,7 @@ export function cleanDescription(listing) {
   if (/\bcookies?\b|улучшить производительность сайта|статистических показателей использования сайта/i.test(text)) {
     return '';
   }
-  return text;
+  return fixAllCaps(text);
 }
 
 function fitDescription(text, budget) {
@@ -650,46 +724,74 @@ export function buildPostCaption(listing) {
   if (listing.phone) tail.push(`📞 ${formatPhone(listing.phone)}`);
   if (listing.url) tail.push(`🔗 ${listing.url}`);
 
-  // 5. Описание (перевод частых UZ-фраз + обрезка по границе слова/предложения)
+  // 5. Описание (перевод частых UZ-фраз + абзацы + обрезка по границе слова/предложения)
   const fixedLength = [...lines, ...tail].join('\n').length + 6;
-  const translatedDesc = translateUzDescription(cleanDescription(listing));
-  const description = fitDescription(translatedDesc, CAPTION_LIMIT - fixedLength);
+  const translatedDesc = translateUzDescription(cleanDescription(listing), listing);
+  const description = formatDescriptionParagraphs(fitDescription(translatedDesc, CAPTION_LIMIT - fixedLength));
   if (description) lines.push('', `📝 ${description}`);
   lines.push('');
 
   return [...lines, ...tail].join('\n');
 }
 
+const JUNK_PHOTO_RE =
+  /(?:^|[/._-])(?:placeholder|no[-_]?photo|no[-_]?image|default[-_]?(?:img|image|avatar)|avatar|logo|icon|favicon|sprite|banner|badge|watermark|blank|1x1)(?:[/._-]|$)|\.(?:svg|gif)(?:\?|$)/i;
+
+/** Проверяет, является ли URL заглушкой, иконкой, логотипом или SVG/GIF. */
+export function isJunkPhotoUrl(url) {
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) return true;
+  return JUNK_PHOTO_RE.test(url.trim());
+}
+
 /**
- * Список фото для альбома: сначала image_urls (если скрапер собрал
- * несколько), затем image_url; без дублей, только http(s), максимум 10.
+ * Безопасно расширяет параметры размера в URL фото с площадок (OLX, Uybor, Realting),
+ * чтобы вместо мелких превью/кропов отдавать полноразмерные изображения.
+ */
+export function upgradePhotoUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return '';
+  let url = rawUrl.trim();
+  if (url.startsWith('//')) url = `https:${url}`;
+  if (!/^https?:\/\//i.test(url)) return '';
+
+  // OLX CDN: ";s=300x200" или ";s=644x461" → ";s=1600x1200"
+  if (/olxcdn\.com|olx\.uz/i.test(url)) {
+    url = url.replace(/;s=\d+x\d+/gi, ';s=1600x1200');
+  }
+  // Параметры query ширины/высоты (w=300, width=400 → 1600)
+  url = url.replace(/([?&](?:w|width)=)(\d+)/gi, (full, prefix, val) =>
+    Number(val) > 0 && Number(val) < 1200 ? `${prefix}1600` : full
+  );
+  // Realting/CDN ресайз-сегменты: /resize/300x200/ → /resize/1600x1200/
+  url = url.replace(/(\/resize\/)\d+x\d+(\/)/gi, '$11600x1200$2');
+  return url;
+}
+
+/**
+ * Список фото для альбома: сначала image_url, затем image_urls;
+ * расширяет превью до полного размера, отсеивает заглушки и дубли, максимум 10.
  */
 export function collectPhotos(listing) {
   const list = [];
   const push = (u) => {
-    if (typeof u !== 'string') return;
-    const url = u.trim();
-    if (/^https?:\/\//i.test(url) && !list.includes(url)) list.push(url);
+    const upgraded = upgradePhotoUrl(u);
+    if (!upgraded || isJunkPhotoUrl(upgraded)) return;
+    if (!list.includes(upgraded)) list.push(upgraded);
   };
-  if (listing.image_url) push(listing.image_url);
-  if (Array.isArray(listing.image_urls)) listing.image_urls.forEach(push);
+  if (listing?.image_url) push(listing.image_url);
+  if (Array.isArray(listing?.image_urls)) listing.image_urls.forEach(push);
   return list.slice(0, MAX_PHOTOS);
 }
 
 /**
  * Достаёт все фото объявления из HTML-страницы (cheerio $): JSON-LD
- * image (строка или массив), og:image, и картинки галереи. Формат
- * вёрстки у каждого сайта свой и может меняться — поэтому это
- * "best effort", а на выходе всегда как минимум og:image (то же, что
- * было раньше).
+ * image (строка или массив), og:image, и картинки галереи.
  */
 export function extractImageUrlsFromHtml($, { extraSelectors = [] } = {}) {
   const found = [];
   const add = (u) => {
-    if (typeof u !== 'string') return;
-    let url = u.trim();
-    if (url.startsWith('//')) url = `https:${url}`;
-    if (/^https?:\/\//i.test(url) && !/\.(svg|gif)(\?|$)/i.test(url) && !found.includes(url)) found.push(url);
+    const upgraded = upgradePhotoUrl(u);
+    if (!upgraded || isJunkPhotoUrl(upgraded)) return;
+    if (!found.includes(upgraded)) found.push(upgraded);
   };
 
   add($('meta[property="og:image"]').attr('content'));
