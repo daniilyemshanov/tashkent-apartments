@@ -143,7 +143,7 @@ export async function fetchUyborListings(dealType = 'rent', propertyType = 'apar
       'User-Agent': 'Mozilla/5.0',
       Accept: 'application/json',
     },
-    timeout: 15000,
+    timeout: 25000,
   });
 
   // Структура ответа пока не проверена вживую — поддерживаем
@@ -170,10 +170,17 @@ export async function fetchUyborListings(dealType = 'rent', propertyType = 'apar
     const id = item.id ?? item._id;
     if (!id) continue;
 
+    const propLabel = propertyType === 'house' ? 'Дом' : propertyType === 'commercial' ? 'Коммерция' : 'Квартира';
+    const roomPart = item.room ? `${item.room}-комн. ` : '';
+    const areaPart = item.square ? `, ${item.square} м²` : '';
+    const floorPart = item.floor ? `, ${item.floor}${item.floorTotal ? `/${item.floorTotal}` : ''} эт.` : '';
+    const distPart = localized(item.district?.name);
+    const structuredTitle = `${roomPart}${propLabel}${areaPart}${floorPart}${distPart ? `, ${distPart}` : ''}`.trim();
+
     const title =
       localized(item.title) ||
       localized(item.name) ||
-      [localized(item.category?.name), localized(item.district?.name)].filter(Boolean).join(', ') ||
+      structuredTitle ||
       'Без названия';
 
     const priceValue = item.price ?? item.priceEquivalent ?? '';
@@ -189,7 +196,8 @@ export async function fetchUyborListings(dealType = 'rent', propertyType = 'apar
     // полей "роли" + текстовое совпадение по всем строковым полям user.
     const { isAgent: sellerIsOrganization, roleText: sellerRoleText } = detectAgentRole(item);
     const orgName = localized(item.user?.organization?.name) || localized(item.user?.organization?.title) || null;
-    const sellerName = orgName || item.user?.name || item.user?.fullName || null;
+    const rawDisplay = item.user?.displayName && item.user.displayName !== 'Без имени' ? item.user.displayName : null;
+    const sellerName = orgName || item.user?.name || item.user?.fullName || rawDisplay || null;
     if (sellerIsOrganization) {
       console.log(`[uybor-${propertyType}-${dealType}] продавец "${sellerName || '?'}" помечен как риелтор/агентство (${sellerRoleText})`);
     }
@@ -224,6 +232,7 @@ export async function fetchUyborListings(dealType = 'rent', propertyType = 'apar
       posted_raw: postedRaw || 'неизвестно',
       phone_from_api: phone,
       seller_is_organization: sellerIsOrganization,
+      seller_is_owner: !sellerIsOrganization && item.user?.role === 'private',
       seller_name: sellerName,
       raw_district: rawDistrict,
       image_url: imageUrl,
@@ -295,7 +304,7 @@ export async function fetchUyborDetails(url) {
       `${UYBOR_API}/${id}`,
       {
         headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
-        timeout: 15000,
+        timeout: 25000,
       },
       3
     );

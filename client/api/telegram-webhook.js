@@ -462,56 +462,64 @@ function listingPriceUzs(l) {
 
 // ---------- search ----------
 
+const SEARCH_MAX_ROWS = 100;
+
 async function runSearch(filters) {
   const started = Date.now();
   const cutoff = new Date(Date.now() - SEARCH_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
-  const rows = [];
-  // Supabase caps a response at 1,000 rows. Read bounded pages until exhausted
-  // so post-query currency and text filters cannot silently miss matches.
-  for (let from = 0; ; from += 1000) {
-    let query = supabase.from('listings')
-      .select('title,price,price_value,price_currency,district,rooms,area,url,label_kind,raw_text,created_at')
-      .order('created_at', { ascending: false }).range(from, from + 999)
-      .neq('label_kind', 'agent').neq('is_duplicate', true).gte('created_at', cutoff);
-    if (filters.dealType) query = query.eq('deal_type', filters.dealType);
-    if (filters.propertyType && filters.propertyType !== 'any') query = query.eq('property_type', filters.propertyType);
-    if (filters.districts?.length) query = query.in('district', filters.districts);
-    if (filters.rooms?.length) {
-      const numeric = filters.rooms.filter((r) => r !== '5plus').map(Number).filter(Number.isFinite);
-      const has5plus = filters.rooms.includes('5plus');
-      if (has5plus && numeric.length) query = query.or(`rooms.in.(${numeric.join(',')}),rooms.gte.5`);
-      else if (has5plus) query = query.gte('rooms', 5);
-      else if (numeric.length) query = query.in('rooms', numeric);
-    }
-    if (filters.areaRange?.min != null) query = query.gte('area', filters.areaRange.min);
-    if (filters.areaRange?.max != null) query = query.lte('area', filters.areaRange.max);
-    if (filters.priceRange) {
-      const minUzs = toUzs(filters.priceRange.min, filters.priceRange.currency);
-      const maxUzs = toUzs(filters.priceRange.max, filters.priceRange.currency);
-      const bounds = (currency, divisor) => {
-        const parts = [`price_currency.eq.${currency}`];
-        if (minUzs != null) parts.push(`price_value.gte.${minUzs / divisor}`);
-        if (maxUzs != null) parts.push(`price_value.lte.${maxUzs / divisor}`);
-        return `and(${parts.join(',')})`;
-      };
-      query = query.or(`${bounds('USD', EXCHANGE_RATE_USD_UZS)},${bounds('UZS', 1)}`);
-    }
-    const { data, error } = await query;
-    if (error) {
-      console.error(JSON.stringify({ event: 'supabase_error', operation: 'runSearch', message: error.message, duration_ms: Date.now() - started }));
-      throw new Error(`Supabase search failed: ${error.message}`);
-    }
-    rows.push(...(data || []));
-    if (!data || data.length < 1000) break;
+
+  let query = supabase.from('listings')
+    .select('title,price,price_value,price_currency,district,rooms,area,url,label_kind,created_at')
+    .order('created_at', { ascending: false })
+    .limit(SEARCH_MAX_ROWS)
+    .eq('label_kind', 'owner')
+    .not('is_duplicate', 'is', true)
+    .gte('created_at', cutoff);
+
+  if (filters.dealType) query = query.eq('deal_type', filters.dealType);
+  if (filters.propertyType && filters.propertyType !== 'any') query = query.eq('property_type', filters.propertyType);
+  if (filters.districts?.length) query = query.in('district', filters.districts);
+  if (filters.rooms?.length) {
+    const numeric = filters.rooms.filter((r) => r !== '5plus').map(Number).filter(Number.isFinite);
+    const has5plus = filters.rooms.includes('5plus');
+    if (has5plus && numeric.length) query = query.or(`rooms.in.(${numeric.join(',')}),rooms.gte.5`);
+    else if (has5plus) query = query.gte('rooms', 5);
+    else if (numeric.length) query = query.in('rooms', numeric);
   }
-  let results = rows;
+  if (filters.areaRange?.min != null) query = query.gte('area', filters.areaRange.min);
+  if (filters.areaRange?.max != null) query = query.lte('area', filters.areaRange.max);
+  if (filters.priceRange) {
+    const minUzs = toUzs(filters.priceRange.min, filters.priceRange.currency);
+    const maxUzs = toUzs(filters.priceRange.max, filters.priceRange.currency);
+    const bounds = (currency, divisor) => {
+      const parts = [`price_currency.eq.${currency}`];
+      if (minUzs != null) parts.push(`price_value.gte.${minUzs / divisor}`);
+      if (maxUzs != null) parts.push(`price_value.lte.${maxUzs / divisor}`);
+      return `and(${parts.join(',')})`;
+    };
+    query = query.or(`${bounds('USD', EXCHANGE_RATE_USD_UZS)},${bounds('UZS', 1)}`);
+  }
   if (filters.queryText) {
-    const needle = filters.queryText.toLocaleLowerCase();
-    results = results.filter((l) => `${l.raw_text || ''} ${l.title || ''} ${l.district || ''}`.toLocaleLowerCase().includes(needle));
+    const needle = String(filters.queryText).trim().slice(0, 120);
+    if (needle) {
+      // Escape SQL LIKE wildcards and PostgREST .or() syntax delimiters
+      const escaped = needle.replace(/[%_]/g, (m) => `\\${m}`).replace(/[,()]/g, ' ').trim();
+      if (escaped) {
+        query = query.or(`title.ilike.%${escaped}%,district.ilike.%${escaped}%,raw_text.ilike.%${escaped}%`);
+      }
+    }
   }
+
+  const { data, error } = await query;
+  if (error) {
+    console.error(JSON.stringify({ event: 'supabase_error', operation: 'runSearch', message: error.message, duration_ms: Date.now() - started }));
+    throw new Error(`Supabase search failed: ${error.message}`);
+  }
+
+  const results = data || [];
   const rank = { owner: 0, unchecked: 1, uncertain: 2, agent: 3 };
   results.sort((a, b) => (rank[a.label_kind] ?? 1) - (rank[b.label_kind] ?? 1) || new Date(b.created_at) - new Date(a.created_at));
-  console.log(JSON.stringify({ event: 'supabase_query', operation: 'runSearch', rows: rows.length, results: results.length, duration_ms: Date.now() - started }));
+  console.log(JSON.stringify({ event: 'supabase_query', operation: 'runSearch', rows: results.length, results: results.length, duration_ms: Date.now() - started }));
   return results.map((l) => ({ title: l.title, price: l.price, district: l.district, rooms: l.rooms, area: l.area, url: l.url, label_kind: l.label_kind }));
 }
 
@@ -1158,7 +1166,7 @@ async function handleMessage(message) {
   // застрял (см. _chatHelper.js). Любая ошибка тут не должна ломать основной
   // поток и не должна показывать пользователю «что-то пошло не так».
   try {
-    const session = message.text ? await getSession(message.chat.id, message.from.id) : null;
+    const session = FIND_WIZARD_ENABLED && message.text ? await getSession(message.chat.id, message.from.id) : null;
     await runChatHelper(message, {
       cmd,
       session,

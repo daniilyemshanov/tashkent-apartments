@@ -77,7 +77,7 @@ export const REALTING_CATEGORIES = {
 // меняется на порядок реже вёрстки/классов.
 const LISTING_LINK_RE = /(?:^|\/\/realting\.uz)\/(property-to-rent|property|commercial|short-term-rental)\/(\d+)(?:[/?].*)?$/;
 const PRICE_RE = /\$[\d\s.,]+(?:\s?млн)?|[\d\s.,]{3,}\s*(?:UZS|сум|у\.?\s?е\.?)/i;
-const MAX_PAGES = 5; // ограничиваем глубину пагинации за один прогон крона
+const MAX_PAGES = 1; // 1 страница (30 самых свежих объявлений на категорию) — крон ходит каждые 15 минут
 
 function extractListingId(href) {
   if (!href) return null;
@@ -109,7 +109,7 @@ export async function fetchRealtingListings(dealType = 'sale', propertyType = 'a
               'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
             'Accept-Language': 'ru-RU,ru;q=0.9',
           },
-          timeout: 15000,
+          timeout: 25000,
         },
         3,
         true // useProxy — см. диагностику 15.08.2026 в http.js: реалтинг тихо блокирует GH Actions IP
@@ -298,7 +298,7 @@ export async function fetchRealtingDetails(url) {
     url,
     {
       headers: { 'User-Agent': 'Mozilla/5.0' },
-      timeout: 15000,
+      timeout: 25000,
     },
     3,
     true // useProxy — та же блокировка GH Actions IP, что и на странице списка выше

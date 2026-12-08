@@ -35,8 +35,9 @@ jobs:
       fail-fast: false
       matrix:
         deal_type: [sale, rent]
+        source_group: [olx, uybor_joymee, realting]
     concurrency:
-      group: scrape-apartments-${{ matrix.deal_type }}
+      group: scrape-apartments-${{ matrix.source_group }}-${{ matrix.deal_type }}
       # cancel-in-progress: false (а не true) — следующий триггер
       # СТАВИТСЯ В ОЧЕРЕДЬ и ждёт, пока текущий прогон ЭТОГО ЖЕ
       # deal_type закончится, вместо того чтобы либо отменять его на
@@ -121,18 +122,17 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         run: npm install
 
-      - name: Запуск проверки (${{ matrix.deal_type }})
+      - name: Запуск проверки (${{ matrix.source_group }} / ${{ matrix.deal_type }})
         if: steps.gate.outputs.skip != 'true'
         run: node src/run.js
         env:
-          # Ограничивает main() в run.js только этим типом сделки —
-          # см. DEAL_TYPE_FILTER/RUN_SALE/RUN_RENT там же. Намеренно
-          # делим по dealType, а не по источнику: кросс-source дедуп
-          # (makeEntityKey) остаётся надёжным только если для ОДНОГО
-          # dealType источники по-прежнему обходятся строго
-          # последовательно одним процессом — что здесь и происходит,
-          # просто sale и rent теперь как раз эти два процесса.
           DEAL_TYPE_FILTER: ${{ matrix.deal_type }}
+          SOURCE_GROUP: ${{ matrix.source_group }}
+          DOMTUT_ENABLED: "false"
+          USE_FREE_AI_FOR_OLX_UNCHECKED: ${{ vars.USE_FREE_AI_FOR_OLX_UNCHECKED || 'false' }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

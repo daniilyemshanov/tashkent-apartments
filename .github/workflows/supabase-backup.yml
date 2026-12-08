@@ -24,10 +24,15 @@ jobs:
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_ENCRYPTION_PASSPHRASE }}
         run: |
           set +x
+          fail() {
+            echo "FAILED_STEP=$1" >> "$GITHUB_ENV"
+            printf '%s' "$2" > "$RUNNER_TEMP/fail_reason.txt"
+            echo "::error::$1: $2"
+            exit 1
+          }
           private=$(gh api "repos/${GITHUB_REPOSITORY}" --jq .private)
           if [ "$private" != "true" ] && [ -z "$BACKUP_PASSPHRASE" ]; then
-            echo '::error::Public repository: set the BACKUP_ENCRYPTION_PASSPHRASE secret so the backup is encrypted before upload (or make the repository private).'
-            exit 1
+            fail "Check encryption passphrase" "Public repository requires BACKUP_ENCRYPTION_PASSPHRASE secret."
           fi
       - uses: supabase/setup-cli@v1
         with:
@@ -39,22 +44,32 @@ jobs:
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_ENCRYPTION_PASSPHRASE }}
         run: |
           set +x
+          fail_db() {
+            local step="$1"
+            local errfile="$2"
+            local msg
+            msg=$(tail -n 3 "$errfile" 2>/dev/null | sed -E 's#postgres(ql)?://[^ ]+#postgres://***#g' | tr '\n' ' ' | cut -c1-220)
+            if [ -z "$msg" ]; then msg="unknown error (see sanitized workflow step)"; fi
+            echo "FAILED_STEP=$step" >> "$GITHUB_ENV"
+            printf '%s' "$msg" > "$RUNNER_TEMP/fail_reason.txt"
+            echo "::error::$step failed: $msg"
+            exit 1
+          }
           if [ -z "$SUPABASE_DB_URL" ]; then
+            echo "FAILED_STEP=Export database" >> "$GITHUB_ENV"
+            printf '%s' "SUPABASE_DB_URL secret is not configured" > "$RUNNER_TEMP/fail_reason.txt"
             echo '::error::SUPABASE_DB_URL secret is not configured'
             exit 1
           fi
           mkdir -p "$RUNNER_TEMP/supabase-backup"
           if ! supabase db dump --db-url "$SUPABASE_DB_URL" --role-only -f "$RUNNER_TEMP/supabase-backup/roles.sql" >/dev/null 2>"$RUNNER_TEMP/roles.err"; then
-            echo '::error::Supabase roles export failed; details were suppressed to protect credentials'
-            exit 1
+            fail_db "Supabase roles export" "$RUNNER_TEMP/roles.err"
           fi
           if ! supabase db dump --db-url "$SUPABASE_DB_URL" -f "$RUNNER_TEMP/supabase-backup/schema.sql" >/dev/null 2>"$RUNNER_TEMP/schema.err"; then
-            echo '::error::Supabase schema export failed; details were suppressed to protect credentials'
-            exit 1
+            fail_db "Supabase schema export" "$RUNNER_TEMP/schema.err"
           fi
           if ! supabase db dump --db-url "$SUPABASE_DB_URL" --data-only --use-copy -x storage.buckets_vectors -x storage.vector_indexes -f "$RUNNER_TEMP/supabase-backup/data.sql" >/dev/null 2>"$RUNNER_TEMP/data.err"; then
-            echo '::error::Supabase data export failed; details were suppressed to protect credentials'
-            exit 1
+            fail_db "Supabase data export" "$RUNNER_TEMP/data.err"
           fi
           test -s "$RUNNER_TEMP/supabase-backup/roles.sql"
           test -s "$RUNNER_TEMP/supabase-backup/schema.sql"
@@ -93,17 +108,28 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           LISTING_RETENTION_DAYS: ${{ vars.LISTING_RETENTION_DAYS }}
-        run: node .github/scripts/cleanup-listings.mjs --preview
+        run: |
+          if ! node .github/scripts/cleanup-listings.mjs --preview; then
+            echo "FAILED_STEP=Preview old listing candidates" >> "$GITHUB_ENV"
+            exit 1
+          fi
       - name: Purge old listings only after explicit opt-in
         if: success() && vars.ENABLE_LISTING_RETENTION_PREVIEW == 'true' && vars.ENABLE_LISTING_RETENTION_CLEANUP == 'true'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           LISTING_RETENTION_DAYS: ${{ vars.LISTING_RETENTION_DAYS }}
-        run: node .github/scripts/cleanup-listings.mjs --purge
+        run: |
+          if ! node .github/scripts/cleanup-listings.mjs --purge; then
+            echo "FAILED_STEP=Purge old listings" >> "$GITHUB_ENV"
+            exit 1
+          fi
       - name: Notify admin if backup fails
         if: failure()
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ADMIN_CHAT_ID: ${{ secrets.TELEGRAM_ADMIN_CHAT_ID }}
-        run: node .github/scripts/telegram-alert.mjs '⚠️ Workflow резервной копии или очистки завершился ошибкой. Проверьте GitHub Actions; артефакт резервной копии мог уже быть создан.'
+        run: |
+          step="${FAILED_STEP:-unknown step}"
+          reason=$(cat "$RUNNER_TEMP/fail_reason.txt" 2>/dev/null || echo "see GitHub Actions logs")
+          node .github/scripts/telegram-alert.mjs "⚠️ Backup/Cleanup ошибка на шаге [${step}]: ${reason}"

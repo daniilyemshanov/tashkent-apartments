@@ -108,7 +108,7 @@ export async function fetchOlxListings(dealType = 'rent', propertyType = 'apartm
     url,
     {
       headers: OLX_BROWSER_HEADERS,
-      timeout: 15000,
+      timeout: 25000,
     },
     3,
     true // useProxy — см. http.js: список объявлений это то, что бьётся 403 всю ночь
@@ -250,7 +250,7 @@ export async function fetchOlxDetails(url, { skipPhone = false } = {}) {
     url,
     {
       headers: OLX_BROWSER_HEADERS,
-      timeout: 15000,
+      timeout: 25000,
     },
     3,
     true // useProxy
@@ -350,76 +350,74 @@ export async function fetchOlxDetails(url, { skipPhone = false } = {}) {
   // безусловный признак агента, даже без похода на страницу профиля и
   // подсчёта объявлений (у которого посчитанное число может быть и
   // маленьким, если агент только начал работать на OLX).
-  const asideCard = $('[data-testid="aside"]');
+  const asideCard = $('[data-testid="aside"], [data-cy="seller_card"], [data-testid="seller-card"]');
   let sellerCardName = '';
   let sellerAvatarAlt = '';
-  let sellerListingsUrl = null; // ⚠️ была случайно потеряна при одной из правок — из-за
-  // этого fetchOlxDetails падал с ReferenceError на КАЖДОМ объявлении
-  // (строгий режим ES-модулей не прощает присваивание необъявленной
-  // переменной), и весь блок детекции агента вообще не выполнялся.
+  let sellerListingsUrl = null;
+  const normalizeOlxUrl = (href) => {
+    if (!href) return null;
+    if (href.startsWith('http')) return href;
+    return `https://www.olx.uz${href.startsWith('/') ? '' : '/'}${href}`;
+  };
   if (asideCard.length) {
-    const asideLink = asideCard.find('a[href*=".olx.uz/"]').first();
+    const asideLink = asideCard.find('a[href*="/list/user/"], a[href*=".olx.uz/"]').first();
     const asideHref = asideLink.attr('href');
     if (asideHref) {
-      sellerListingsUrl = asideHref.startsWith('http') ? asideHref : `https://www.olx.uz${asideHref}`;
+      sellerListingsUrl = normalizeOlxUrl(asideHref);
     }
     sellerAvatarAlt = asideCard.find('img').attr('alt') || '';
-    sellerCardName = asideLink.text().trim();
+    const asideLinkClone = asideLink.clone();
+    asideLinkClone.find('style, script').remove();
+    sellerCardName = asideLinkClone.find('h4, h3, [data-cy="seller_name"], [data-testid="seller-name"]').first().text().trim() ||
+      asideLinkClone.text().replace(/на\s+OLX\s+с.*$/i, '').replace(/Онлайн.*$/i, '').replace(/\s+/g, ' ').trim();
   }
   const AGENT_NAME_HINT_RE =
-    /риэлтор|риелтор|realtor|\brealty\b|real\s*estate|недвижимост|агентств|\bagency\b|\bagent\b/i;
+    /риэлтор|риелтор|маклер|realtor|\brealty\b|real\s*estate|недвижимост|агентств|\bagency\b|\bagent\b|rieltor|riyelter|makler|agentlik|ko['’]?chmas\s+mulk/i;
   const sellerNameLooksLikeAgent = AGENT_NAME_HINT_RE.test(`${sellerCardName} ${sellerAvatarAlt}`);
+  const sellerIsBusiness =
+    /"is_business"\s*:\s*true/i.test(html) ||
+    /"business"\s*:\s*true/i.test(html) ||
+    asideCard.find('[data-testid="business-badge"], [data-cy="business-badge"]').length > 0 ||
+    /\bбизнес\b|\bbiznes\b/i.test(asideCard.find('[data-testid*="badge"], span').text());
 
-  // Ссылка на профиль продавца — запасной путь (карусель "Все
-  // объявления автора"), если карточка "ПОЛЬЗОВАТЕЛЬ" выше почему-то не
-  // нашлась. ПОДТВЕРЖДЕНО ВЖИВУЮ 08.08.2026 через DevTools на реальной
-  // странице:
-  //   <section class="..." data-cy="seller-other-ads">
-  //     <div class="... flex">
-  //       <h3 ...>Все объявления автора</h3>
-  //       <a href="https://alpharealty0016.olx.uz/home/">Смотреть все</a>
-  //     </div>
-  //     ...карусель объявлений продавца...
-  //   </section>
-  // Два важных вывода из этого:
-  //  1) data-cy="seller-other-ads" — стабильный тестовый атрибут,
-  //     гораздо надёжнее текста кнопки или структуры вёрстки (текст
-  //     кнопки OLX уже дважды менял).
-  //  2) Ссылка НЕ вида olx.uz/o/{id} (как предполагалось раньше и чего
-  //     на OLX Узбекистана просто нет) — это ПОДДОМЕН самого продавца
-  //     ({slug}.olx.uz/home/). Старый тир-1 (`a[href^="/o/"]`) поэтому
-  //     никогда не срабатывал и всё падало в слабый fallback
-  //     (authorAdsCountHint, который может путать категории и требует
-  //     вдвое больший порог) — это и было основной причиной, почему
-  //     агенты стабильно проскакивали.
   let authorLinkEl = null;
 
+  // Fallback 1: explicit /list/user/ link anywhere on the page (standard OLX private/regular seller profile)
+  if (!sellerListingsUrl) {
+    const userLink = $('a[href*="/list/user/"]').first();
+    const href = userLink.attr('href');
+    if (href) {
+      sellerListingsUrl = normalizeOlxUrl(href);
+      authorLinkEl = userLink.get(0);
+    }
+  }
+
+  // Fallback 2: data-cy="seller-other-ads" carousel
   const sellerSection = $('[data-cy="seller-other-ads"]');
   if (!sellerListingsUrl && sellerSection.length) {
     const link = sellerSection.find('a[href]').first();
     const href = link.attr('href');
     if (href) {
-      sellerListingsUrl = href.startsWith('http') ? href : `https://www.olx.uz${href}`;
+      sellerListingsUrl = normalizeOlxUrl(href);
       authorLinkEl = link.get(0);
     }
   }
 
-  // Запасные варианты — вдруг OLX когда-нибудь уберёт data-cy. Ни один
-  // из них не подтверждён вживую (в отличие от варианта выше), включая
-  // старый a[href^="/o/"] — оставлен просто на случай, что на каких-то
-  // объявлениях всё же встретится такой путь.
+  // Fallback 3: legacy /o/ links
   if (!sellerListingsUrl) {
     $('a[href^="/o/"], a[href*="olx.uz/o/"]').each((_, el) => {
       if (sellerListingsUrl) return;
       const href = $(el).attr('href');
       if (href) {
-        sellerListingsUrl = href.startsWith('http') ? href : `https://www.olx.uz${href}`;
+        sellerListingsUrl = normalizeOlxUrl(href);
         authorLinkEl = el;
       }
     });
   }
 
-  const AUTHOR_LINK_TEXT_RE = /все\s+объявлени|объявлени[яй]\s+(?:автора|продавца)|профиль\s+продавца/i;
+  // Fallback 4: anchor text in Russian or Uzbek
+  const AUTHOR_LINK_TEXT_RE =
+    /все\s+объявлени|другие\s+объявлени|объявлени[яй]\s+(?:автора|продавца|пользователя)|профиль\s+продавца|barcha\s+e['’]?lonlar|foydalanuvchi/i;
   if (!sellerListingsUrl) {
     $('a').each((_, el) => {
       if (sellerListingsUrl) return;
@@ -427,29 +425,44 @@ export async function fetchOlxDetails(url, { skipPhone = false } = {}) {
       if (AUTHOR_LINK_TEXT_RE.test(text)) {
         const href = $(el).attr('href');
         if (href) {
-          sellerListingsUrl = href.startsWith('http') ? href : `https://www.olx.uz${href}`;
+          sellerListingsUrl = normalizeOlxUrl(href);
           authorLinkEl = el;
         }
       }
     });
   }
 
+  // Fallback 5: heading "Все объявления автора" + sibling "Смотреть все"
   if (!sellerListingsUrl) {
-    // Заголовок "Все объявления автора" — на случай, если data-cy
-    // пропадёт, но структура "заголовок + соседняя ссылка" останется.
     const heading = $('*')
       .filter((_, el) => {
         const own = $(el).clone().children().remove().end().text().trim().toLowerCase();
-        return own === 'все объявления автора';
+        return own === 'все объявления автора' || own === "muallifning barcha e'lonlari";
       })
       .first();
     if (heading.length) {
       const container = heading.closest('section, div').length ? heading.closest('section, div') : heading.parent();
-      const link = container.find('a').filter((_, el) => /смотреть\s*все/i.test($(el).text())).first();
+      const link = container.find('a').filter((_, el) => /смотреть\s*все|barchasini/i.test($(el).text())).first();
       const href = link.attr('href');
       if (href) {
-        sellerListingsUrl = href.startsWith('http') ? href : `https://www.olx.uz${href}`;
+        sellerListingsUrl = normalizeOlxUrl(href);
         authorLinkEl = link.get(0);
+      }
+    }
+  }
+
+  // Fallback 6: embedded JSON / __PRERENDERED_STATE__ / script state
+  if (!sellerListingsUrl) {
+    const listUserMatch = html.match(/https?:\/\/(?:www\.)?olx\.uz\/list\/user\/[A-Za-z0-9_-]+\/?|\/list\/user\/[A-Za-z0-9_-]+\/?/);
+    if (listUserMatch) {
+      sellerListingsUrl = normalizeOlxUrl(listUserMatch[0]);
+    } else {
+      const userIdMatch =
+        html.match(/"user"\s*:\s*\{[^}]*?"id"\s*:\s*(\d+)/) ||
+        html.match(/"user_id"\s*:\s*(\d+)/) ||
+        html.match(/"seller"\s*:\s*\{[^}]*?"id"\s*:\s*(\d+)/);
+      if (userIdMatch) {
+        sellerListingsUrl = `https://www.olx.uz/list/user/${userIdMatch[1]}/`;
       }
     }
   }
@@ -517,6 +530,7 @@ export async function fetchOlxDetails(url, { skipPhone = false } = {}) {
     sellerName: sellerName || null,
     sellerListingsUrl,
     sellerNameLooksLikeAgent,
+    sellerIsOrganization: sellerIsBusiness,
     authorAdsCountHint,
     locationDistrict,
     phone,
@@ -555,7 +569,7 @@ export async function fetchOlxSellerListingsCount(sellerListingsUrl) {
   try {
     const { data: html } = await getWithRetry(
       sellerListingsUrl,
-      { headers: OLX_BROWSER_HEADERS, timeout: 15000 },
+      { headers: OLX_BROWSER_HEADERS, timeout: 25000 },
       2,
       true // useProxy
     );
@@ -571,7 +585,11 @@ export async function fetchOlxSellerListingsCount(sellerListingsUrl) {
     // SELLER_LISTINGS_AGENT_THRESHOLD — одна из основных причин, почему
     // агенты проскакивали как "не агент".
     const bodyText = $('body').text().replace(/\s+/g, ' ');
-    const foundMatch = bodyText.match(/Мы нашли\s+([\d\s]+?)\s*объявлени/i);
+    const foundMatch =
+      bodyText.match(/Мы нашли\s+([\d\s]+?)\s*объявлени/i) ||
+      bodyText.match(/([\d\s]+?)\s*ta\s+e['’]?lon\s+topildi/i) ||
+      bodyText.match(/Topildi\s+([\d\s]+?)\s*ta\s+e['’]?lon/i) ||
+      bodyText.match(/Biz\s+([\d\s]+?)\s*ta\s+e['’]?lon\s+topdik/i);
     if (foundMatch) {
       const num = Number(foundMatch[1].replace(/\s/g, ''));
       if (Number.isFinite(num)) return num;

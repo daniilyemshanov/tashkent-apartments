@@ -1,5 +1,7 @@
 import axios from 'axios';
-import { HttpsProxyAgent } from 'https-proxy-agent';
+import httpsProxyAgentPkg from 'https-proxy-agent';
+
+const HttpsProxyAgent = httpsProxyAgentPkg.HttpsProxyAgent || httpsProxyAgentPkg;
 
 // Прокси для запросов к olx.uz (см. диагностику 11.08.2026: 403 на
 // категории "продажа" держится всю ночь при неизменных заголовках и
@@ -39,6 +41,9 @@ export async function getWithRetry(url, options = {}, retries = 3, useProxy = fa
       console.warn(
         `Попытка ${attempt}/${retries} не удалась (${url})${status ? `, статус ${status}` : ''}: ${err.message}`
       );
+      if (status === 400 || status === 404 || status === 410) {
+        break;
+      }
       if (attempt < retries) {
         // 403 обычно значит "сайт распознал бота и временно блокирует
         // этот IP/паттерн запросов" — а не разовый сетевой сбой.
@@ -47,7 +52,9 @@ export async function getWithRetry(url, options = {}, retries = 3, useProxy = fa
         // с небольшим случайным разбросом, чтобы не быть настолько
         // предсказуемыми.
         const isBlocked = status === 403 || status === 429;
-        const baseDelay = isBlocked ? attempt * 15000 : attempt * 2000; // блок: 15с,30с... / обычный сбой: 2с,4с,6с...
+        const baseDelay = isBlocked
+          ? Math.min(15000 * (2 ** (attempt - 1)), 60000)
+          : Math.min(2000 * (2 ** (attempt - 1)), 16000);
         const jitter = Math.floor(Math.random() * 2000);
         await new Promise((r) => setTimeout(r, baseDelay + jitter));
       }

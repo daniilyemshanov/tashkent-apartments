@@ -1,5 +1,5 @@
 import TelegramBot from 'node-telegram-bot-api';
-import { getTopicId, getExtraMessageIds } from './db.js';
+import { getTopicId, getExtraMessageIds, checkAndRecordAlertCooldown } from './db.js';
 import { getDistrictCoords } from './geo.js';
 import { coordsCaption } from './geoCoords.js';
 import { buildPostCaption, collectPhotos } from './postFormat.js';
@@ -497,15 +497,31 @@ export async function editNotifiedMessageText(listing) {
  * не задан — алерт просто не отправится (см. предупреждение в
  * консоли), это не ломает остальной пайплайн.
  */
-export async function notifyAlert(text) {
+const DEFAULT_ALERT_COOLDOWN_MS = 150 * 60 * 1000; // 2.5 часа
+const sentAlertKeysInRun = new Map();
+
+export async function notifyAlert(text, { key = null, cooldownMs = DEFAULT_ALERT_COOLDOWN_MS } = {}) {
   if (!bot || !adminChatId) {
     if (!adminChatId) {
       console.warn('⚠️  TELEGRAM_ADMIN_CHAT_ID не задан — алерт не отправлен:', text);
     }
     return;
   }
+  const effectiveKey = key || text.slice(0, 120);
+  const lastInRun = sentAlertKeysInRun.get(effectiveKey);
+  if (lastInRun && Date.now() - lastInRun < cooldownMs) {
+    console.log(`[alert-cooldown] Пропускаю повторный алерт (${effectiveKey}) в рамках прогона.`);
+    return;
+  }
+  const allowed = await checkAndRecordAlertCooldown(effectiveKey, cooldownMs, text);
+  if (!allowed) {
+    console.log(`[alert-cooldown] Пропускаю повторный алерт (${effectiveKey}) — действует cooldown.`);
+    sentAlertKeysInRun.set(effectiveKey, Date.now());
+    return;
+  }
   try {
     await bot.sendMessage(adminChatId, text);
+    sentAlertKeysInRun.set(effectiveKey, Date.now());
   } catch (err) {
     console.error('Не удалось отправить алерт в Telegram:', err.message);
   }

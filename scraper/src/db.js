@@ -221,6 +221,32 @@ export async function countListingsByPhone(phoneNormalized, excludeId) {
   return count || 0;
 }
 
+/**
+ * Подсчитывает, сколько ДРУГИХ объявлений в базе опубликованы тем же
+ * seller_name (доп. кросс-проверка, когда телефон скрыт или профиль
+ * продавца не удалось открыть).
+ */
+export async function countListingsBySellerName(sellerName, excludeId = null) {
+  const name = String(sellerName || '').trim();
+  if (!name || name.length < 3 || /^[\d+\s\-()]+$/.test(name)) return 0;
+  try {
+    let query = supabase
+      .from('listings')
+      .select('id', { count: 'exact', head: true })
+      .eq('seller_name', name);
+    if (excludeId) query = query.neq('id', excludeId);
+    const { count, error } = await query;
+    if (error) {
+      console.warn('Supabase (countListingsBySellerName) ошибка:', error.message);
+      return 0;
+    }
+    return count || 0;
+  } catch (err) {
+    console.warn('Supabase (countListingsBySellerName) исключение:', err.message);
+    return 0;
+  }
+}
+
 // Темы по районам почти не меняются (максимум ~6 групп × 13 районов = ~80
 // строк), поэтому читаем всю таблицу ОДИН раз за процесс и дальше берём из
 // памяти, вместо отдельного запроса на каждое объявление.
@@ -277,4 +303,33 @@ export async function saveTopicId(groupKey, district, messageThreadId) {
   }
   if (topicCache) topicCache.set(`${groupKey}|${district}`, messageThreadId);
   return true;
+}
+
+/**
+ * Checks whether an alert with the given key is outside its cooldown window,
+ * and records the send timestamp if allowed. Falls back to `true` if the
+ * `alert_cooldowns` table does not exist yet.
+ */
+export async function checkAndRecordAlertCooldown(key, cooldownMs, message = '') {
+  if (!key || !cooldownMs || cooldownMs <= 0) return true;
+  try {
+    const { data, error } = await supabase
+      .from('alert_cooldowns')
+      .select('last_sent_at')
+      .eq('key', key)
+      .maybeSingle();
+    if (error) return true;
+    if (data?.last_sent_at) {
+      const elapsed = Date.now() - new Date(data.last_sent_at).getTime();
+      if (Number.isFinite(elapsed) && elapsed < cooldownMs) {
+        return false;
+      }
+    }
+    await supabase
+      .from('alert_cooldowns')
+      .upsert({ key, last_sent_at: new Date().toISOString(), message: String(message).slice(0, 500) });
+    return true;
+  } catch {
+    return true;
+  }
 }

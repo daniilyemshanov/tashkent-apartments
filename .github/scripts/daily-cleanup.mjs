@@ -11,8 +11,8 @@
 import { pathToFileURL } from 'node:url';
 import { sendTelegramAlert } from './telegram-alert.mjs';
 
-const TIMEOUT_MS = 60000;
-const MAX_ROUNDS = 40;
+const TIMEOUT_MS = 90000;
+const MAX_ROUNDS = 100;
 const MB = 1024 * 1024;
 
 function intFromEnv(name, fallback) {
@@ -72,6 +72,13 @@ export async function runCleanup({ rpc, live, args, maxRounds = MAX_ROUNDS }) {
     totals.slimmed += last.slimmed || 0;
     totals.trimmed += last.trimmed || 0;
     totals.purged += last.purged || 0;
+    console.log(JSON.stringify({
+      event: 'daily_cleanup_round',
+      round: rounds,
+      mode: live ? 'live' : 'dry_run',
+      purged: last.purged || 0,
+      slimmed: last.slimmed || 0,
+    }));
     // В пробном режиме одного вызова достаточно — он ничего не меняет.
     if (!live) break;
   } while (rounds < maxRounds && (last.slimmed || last.trimmed || last.purged));
@@ -88,7 +95,7 @@ async function main() {
     p_keep_days: intFromEnv('KEEP_DAYS', 14),
     p_keep_agent_days: intFromEnv('KEEP_AGENT_DAYS', 30),
     p_text_days: intFromEnv('TEXT_DAYS', 7),
-    p_batch_size: intFromEnv('CLEANUP_BATCH_SIZE', 2000),
+    p_batch_size: intFromEnv('CLEANUP_BATCH_SIZE', 250),
   };
   const alertMb = intFromEnv('DB_SIZE_ALERT_MB', 350);
 
@@ -128,18 +135,25 @@ async function main() {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch(async (error) => {
     const missing = error?.status === 404;
+    const reason = error?.name === 'AbortError' ? 'timeout' : missing ? 'function_missing' : 'request_or_configuration_error';
+    const detail = error?.pgMessage || (error?.status ? '' : String(error?.message || '').slice(0, 200));
     console.error(JSON.stringify({
       event: 'daily_cleanup_failed',
-      reason: error?.name === 'AbortError' ? 'timeout' : missing ? 'function_missing' : 'request_or_configuration_error',
+      reason,
       // Подробности без секретов — чтобы по логу было видно, что именно не так.
       http_status: error?.status,
       pg_code: error?.pgCode,
-      detail: error?.pgMessage || (error?.status ? undefined : String(error?.message || '').slice(0, 200)),
+      detail: detail || undefined,
     }));
+    const parts = [
+      error?.status ? `HTTP ${error.status}` : null,
+      error?.pgCode ? `PG ${error.pgCode}` : null,
+      detail || reason,
+    ].filter(Boolean);
     await sendTelegramAlert(
       missing
-        ? '⚠️ Ежедневная чистка базы не запустилась: в Supabase нет функции daily_cleanup. Выполните supabase/18_storage_diet.sql в SQL Editor.'
-        : '⚠️ Ежедневная чистка базы Supabase завершилась ошибкой. Проверьте GitHub Actions → Daily cleanup.'
+        ? '⚠️ Daily cleanup: в Supabase нет функции daily_cleanup (HTTP 404). Выполните supabase/20_search_performance_and_cleanup_fix.sql в SQL Editor.'
+        : `⚠️ Daily cleanup завершился ошибкой (${parts.join(' | ')}). Проверьте GitHub Actions → Daily cleanup.`
     );
     process.exitCode = 1;
   });

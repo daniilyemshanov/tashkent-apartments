@@ -6,37 +6,32 @@ import { findAgentTextSignal } from '../agentSignals.js';
 
 const DOMTUT_ENABLED = process.env.DOMTUT_ENABLED !== 'false';
 const DOMTUT_BASE = 'https://domtut.uz';
-const MAX_PAGES = 3;
+const MAX_PAGES = 2;
 
 const DOMTUT_CATEGORIES = {
   apartment: {
     sale: [
-      'https://domtut.uz/uz/filter/search?form=resale',
-      'https://domtut.uz/uz/filter/search?form=building',
+      'https://domtut.uz/filter/search?form=resale',
+      'https://domtut.uz/filter/search?form=building',
     ],
     rent: [
-      'https://domtut.uz/uz/filter/search?format=rent&object=apartment',
-      'https://domtut.uz/filter/search?format=rent&object=apartment',
+      'https://domtut.uz/filter/search?format=rent',
     ],
   },
   house: {
     sale: [
-      'https://domtut.uz/uz/filter/house',
-      'https://domtut.uz/filter/house',
+      'https://domtut.uz/filter/search?object=house',
     ],
     rent: [
-      'https://domtut.uz/uz/filter/search?format=rent&object=house',
       'https://domtut.uz/filter/search?format=rent&object=house',
     ],
   },
   commercial: {
     sale: [
-      'https://domtut.uz/uz/filter/search?object=commercial',
-      'https://domtut.uz/filter/search?object=commercial',
+      'https://domtut.uz/commerce?object=commercial',
     ],
     rent: [
-      'https://domtut.uz/uz/filter/search?format=rent&object=commercial',
-      'https://domtut.uz/filter/search?format=rent&object=commercial',
+      'https://domtut.uz/commerce?format=rent&object=commercial',
     ],
   },
 };
@@ -112,7 +107,7 @@ export async function fetchDomtutListings(dealType = 'sale', propertyType = 'apa
 
   for (const route of urls) {
     for (let page = 1; page <= MAX_PAGES; page++) {
-      const url = page === 1 ? route : `${route}${route.includes('?') ? '&' : '?'}page=${page}`;
+      const url = page === 1 ? route : `${route}${route.includes('?') ? '&' : '?'}p=${page}`;
       let html;
       try {
         const res = await getWithRetry(
@@ -123,7 +118,7 @@ export async function fetchDomtutListings(dealType = 'sale', propertyType = 'apa
                 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
               'Accept-Language': 'ru-RU,ru;q=0.9',
             },
-            timeout: 15000,
+            timeout: 25000,
           },
           2,
           false
@@ -137,38 +132,58 @@ export async function fetchDomtutListings(dealType = 'sale', propertyType = 'apa
       }
 
       const $ = cheerio.load(html);
-      const candidates = $('a[href]')
-        .filter((_, el) => {
-          const href = $(el).attr('href') || '';
-          return LISTING_LINK_RE.test(href);
-        })
-        .toArray();
+      const cards = $('.search-results .results-list-group .item').toArray();
 
       if (page === 1) {
         console.log(
-          `[domtut-${propertyType}-${dealType}] диагностика: html=${html.length} байт, найдено ссылок-кандидатов=${candidates.length}, title="${$('title').text().trim().slice(0, 80)}"`
+          `[domtut-${propertyType}-${dealType}] диагностика: html=${html.length} байт, карточек=${cards.length}, title="${$('title').text().trim().slice(0, 80)}"`
         );
       }
 
-      if (candidates.length === 0) {
+      if (cards.length === 0) {
         if (page === 1) {
-          console.warn(`[domtut-${propertyType}-${dealType}] на странице 1 не нашлось ссылок на объявления`);
+          console.warn(`[domtut-${propertyType}-${dealType}] на странице 1 не нашлось карточек объявлений`);
         }
         break;
       }
 
       let foundNewOnThisPage = false;
-      for (const el of candidates) {
-        const link = $(el);
+      for (const cardEl of cards) {
+        const card = $(cardEl);
+        const link = card.find('a[itemprop="url"], a[href*="/nedvizhimost/"]').first();
         const href = link.attr('href') || '';
+        if (!LISTING_LINK_RE.test(href)) continue;
+
         const fullUrl = absUrl(href.split('?')[0]);
         const externalId = href.split('/').filter(Boolean).pop() || null;
         if (!fullUrl || !externalId || seen.has(externalId)) continue;
 
-        const title = extractTitle(link, $);
+        const titleEl = card.find('.info-block__title [itemprop="name"], [itemprop="name"]').first().clone();
+        titleEl.find('style, script').remove();
+        const title = titleEl.text().replace(/\s+/g, ' ').trim();
         if (!title) continue;
 
-        const { price, district } = extractCardData($, link);
+        const priceSpan = card.find('.main-price [itemprop="price"] span.price').first();
+        const pricePostfix = card.find('.main-price [itemprop="price"] span.price_postfix').first().text().trim();
+        let price = '';
+        if (priceSpan.length) {
+          const numText = priceSpan.text().replace(/\s+/g, ' ').trim();
+          const uzsAttr = priceSpan.attr('uzs');
+          if (numText) {
+            price = `${numText}${pricePostfix ? ` ${pricePostfix}` : ''}`.trim();
+          } else if (uzsAttr) {
+            price = `${uzsAttr} сум`;
+          }
+        } else {
+          const rawPriceText = card.find('.main-price [itemprop="price"]').first().text().replace(/\s+/g, ' ').trim();
+          const match = rawPriceText.match(PRICE_RE);
+          if (match) price = match[0].trim();
+        }
+
+        const addrText = card.find('.light-block address, address').first().text().replace(/\s+/g, ' ').trim();
+        const districtMatch = addrText.match(DISTRICT_RE);
+        const district = districtMatch ? districtMatch[0] : (addrText.split(',')[0]?.trim() || null);
+
         foundNewOnThisPage = true;
 
         seen.set(externalId, {
@@ -203,7 +218,7 @@ export async function fetchDomtutDetails(url) {
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
           'Accept-Language': 'ru-RU,ru;q=0.9',
         },
-        timeout: 15000,
+        timeout: 25000,
       },
       2,
       false

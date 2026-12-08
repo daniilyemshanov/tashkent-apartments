@@ -22,7 +22,7 @@ export default async function handler(req, res) {
   const days = daysParam === 'all' ? null : Number(daysParam) || 3;
 
   function base() {
-    let query = supabase.from('listings').select('*', { count: 'exact', head: true });
+    let query = supabase.from('listings').select('id', { count: 'estimated', head: true });
     if (days !== null) {
       const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
       query = query.gte('created_at', cutoff);
@@ -47,6 +47,7 @@ export default async function handler(req, res) {
     for (const r of [totalRes, todayRes, ownersRes, notContactedRes]) {
       if (r.error) throw new Error(r.error.message);
     }
+    res.setHeader('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=120');
     res.status(200).json({
       total: totalRes.count ?? 0,
       today: todayRes.count ?? 0,

@@ -113,7 +113,7 @@ const JOYMEE_CATEGORY = {
 // вживую, что perPagePlain можно задавать произвольно большим — пока
 // используем то же значение, что видели в реальных запросах сайта
 // (10), чтобы не выглядеть подозрительно на фоне обычного трафика.
-const JOYMEE_PER_PAGE = 10;
+const JOYMEE_PER_PAGE = 30;
 
 // Фильтруем "сегодня" И "вчера" — тот же принцип, что у OLX/Uybor (см.
 // RECENT_RE в olx.js), двухдневное окно вместо одного дня, решение от
@@ -161,7 +161,7 @@ export async function fetchJoymeeListings(dealType = 'rent', propertyType = 'apa
       'User-Agent': 'Mozilla/5.0',
       Accept: 'application/json',
     },
-    timeout: 15000,
+    timeout: 25000,
   });
 
   // Подтверждено вживую: объявления лежат в data.results (объект с
@@ -252,7 +252,7 @@ export async function fetchJoymeeDetails(url) {
       'User-Agent': 'Mozilla/5.0',
       Accept: 'application/json',
     },
-    timeout: 15000,
+    timeout: 25000,
   });
 
   // advertiser_type: 1 подтверждено = "Собственник" на странице
@@ -319,6 +319,7 @@ export async function fetchJoymeeDetails(url) {
     sellerListingsUrl: null,
     authorAdsCountHint: null,
     sellerNameLooksLikeAgent,
+    sellerIsOwner: advertiserType === 1,
     locationDistrict,
     phone,
     ldPrice,

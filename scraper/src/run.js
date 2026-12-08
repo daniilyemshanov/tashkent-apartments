@@ -19,7 +19,9 @@ import {
   saveListing,
   markNotified,
   countListingsByPhone,
+  countListingsBySellerName,
 } from './db.js';
+import { classifyOlxUncheckedWithFreeAi } from './freeAiClassify.js';
 import { normalizeDistrict } from './districts.js';
 import { parsePublishedAt } from './publicationDate.js';
 import { parsePrice, toUsd } from './priceParser.js';
@@ -74,7 +76,9 @@ const RAW_TEXT_MAX_CHARS = 3000;
 
 const PHONE_REGEX = /(\+?998[\s\-]?\d{2}[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2})/;
 const REALTING_ENABLED = process.env.REALTING_ENABLED !== 'false';
-const DOMTUT_ENABLED = process.env.DOMTUT_ENABLED !== 'false';
+const DOMTUT_ENABLED = process.env.DOMTUT_ENABLED === 'true';
+const MAX_SOURCE_DURATION_MS = Number(process.env.MAX_SOURCE_DURATION_MS) || 5 * 60 * 1000;
+const sellerNameCountCache = new Map();
 
 const detailsCache = new Map();
 const sellerCountCache = new Map();
@@ -136,18 +140,61 @@ async function olxDelay() {
 // `process.env.USE_AI_CLASSIFICATION === 'true'`.
 const USE_AI_CLASSIFICATION = false;
 
+const DOMAIN_CIRCUIT_BREAKER_THRESHOLD = 2;
+const domainHealth = new Map(); // sourceName -> { consecutiveFailures: number, tripped: boolean, alertSent: boolean }
+
+function getDomainState(sourceName) {
+  let state = domainHealth.get(sourceName);
+  if (!state) {
+    state = { consecutiveFailures: 0, tripped: false, alertSent: false };
+    domainHealth.set(sourceName, state);
+  }
+  return state;
+}
+
+function isDomainTransientError(err) {
+  const status = err?.response?.status;
+  if (status >= 500) return true;
+  if (err?.code === 'ECONNABORTED' || err?.code === 'ETIMEDOUT' || err?.code === 'ECONNRESET' || err?.code === 'ENOTFOUND') return true;
+  return /timeout|50[0234]|network|socket hang up/i.test(String(err?.message || ''));
+}
+
 async function processSource(fetchList, fetchDetails, sourceName, dealType, fetchSellerCount = null, propertyType = 'apartment') {
   const sourceLabel = `${sourceName}-${propertyType}-${dealType}`;
+  const dState = getDomainState(sourceName);
+  if (dState.tripped) {
+    console.warn(`[${sourceLabel}] пропускаю: circuit breaker домена ${sourceName} уже сработал в этом прогоне.`);
+    return;
+  }
   console.log(`[${sourceLabel}] проверяю новые объявления...`);
 
   let items = [];
   try {
     items = await fetchList(dealType, propertyType);
+    dState.consecutiveFailures = 0;
   } catch (err) {
     console.error(`[${sourceLabel}] ошибка при получении списка:`, err.message);
-    await notifyAlert(
-      `⚠️ ${sourceLabel}: не удалось загрузить список объявлений после нескольких попыток (${err.message}).`
-    );
+    if (isDomainTransientError(err)) {
+      dState.consecutiveFailures++;
+      if (dState.consecutiveFailures >= DOMAIN_CIRCUIT_BREAKER_THRESHOLD) {
+        dState.tripped = true;
+        console.error(`[${sourceName}] circuit breaker: ${dState.consecutiveFailures} ошибок 5xx/таймаута подряд — пропускаю остальные категории домена.`);
+        if (!dState.alertSent) {
+          dState.alertSent = true;
+          await notifyAlert(
+            `⚠️ [${sourceName}] домен недоступен (${err.message}). Остальные категории ${sourceName} пропущены до следующего прогона.`,
+            { key: `domain_down_${sourceName}` }
+          );
+        }
+        return;
+      }
+    }
+    if (!dState.alertSent) {
+      await notifyAlert(
+        `⚠️ ${sourceLabel}: не удалось загрузить список объявлений (${err.message}).`,
+        { key: `list_fail_${sourceName}` }
+      );
+    }
     return;
   }
 
@@ -187,9 +234,14 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
   // Полную запись (getListingById) читаем лишь для тех, кого реально
   // обрабатываем. При сбое базы (null) откатываемся на старое поведение.
   const liteById = await getListingsLiteByIds(items.map((i) => i.id));
+  const sourceStartedAt = Date.now();
 
   for (const item of items) {
     if (circuitBreakerTripped) break;
+    if (Date.now() - sourceStartedAt > MAX_SOURCE_DURATION_MS) {
+      console.warn(`[${sourceLabel}] достигнут лимит времени на источник (${Math.round(MAX_SOURCE_DURATION_MS / 1000)}с) — перехожу к следующему источнику.`);
+      break;
+    }
     const listPrice = parsePrice(item.price);
     const isUnchangedKnown = (row) =>
       row &&
@@ -215,6 +267,8 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
     let sellerListingsUrl = null;
     let authorAdsCountHint = null;
     let sellerNameLooksLikeAgent = false;
+    let detailsSellerIsOrganization = false;
+    let detailsSellerIsOwner = false;
     let detailsFetchFailed = false;
     // "Новостройка"/"вторичный рынок" — см. marketSegment.js. Uybor
     // уже определяет это на этапе списка (fetchUyborListings, только
@@ -229,6 +283,8 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
       sellerListingsUrl = details?.sellerListingsUrl || null;
       authorAdsCountHint = details?.authorAdsCountHint ?? null;
       sellerNameLooksLikeAgent = details?.sellerNameLooksLikeAgent || false;
+      detailsSellerIsOrganization = Boolean(details?.sellerIsOrganization);
+      detailsSellerIsOwner = Boolean(details?.sellerIsOwner);
       // Realting rent: метка "Частный продавец"/"Агентство" видна
       // только на странице объявления (см. fetchRealtingDetails →
       // sellerType), а не в карточке списка — подтверждаем/опровергаем
@@ -303,7 +359,8 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
           `[${sourceLabel}] ${consecutiveDetailFailures} объявлений подряд не удалось открыть — похоже, источник блокирует этот прогон целиком. Останавливаю ${sourceLabel} досрочно, оставшиеся объявления попробуются в следующем прогоне.`
         );
         await notifyAlert(
-          `⚠️ [${sourceLabel}] ${consecutiveDetailFailures} объявлений подряд не открылись (похоже на блокировку источника) — прогон источника остановлен досрочно, чтобы не тратить часы на заведомо обречённые запросы. Оставшиеся объявления попробуются в следующем прогоне через 15 минут.`
+          `⚠️ [${sourceLabel}] ${consecutiveDetailFailures} объявлений подряд не открылись (похоже на блокировку источника) — прогон источника остановлен досрочно, чтобы не тратить часы на заведомо обречённые запросы. Оставшиеся объявления попробуются в следующем прогоне через 15 минут.`,
+          { key: `details_cb_${sourceName}` }
         );
       }
     }
@@ -373,6 +430,21 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
       }
     }
 
+    if (!isConfirmedAgent && sellerName) {
+      const nameCacheKey = `${sellerName}:${item.id}`;
+      let sellerReuseCount = 0;
+      if (sellerNameCountCache.has(nameCacheKey)) {
+        sellerReuseCount = sellerNameCountCache.get(nameCacheKey);
+      } else {
+        sellerReuseCount = await countListingsBySellerName(sellerName, item.id);
+        sellerNameCountCache.set(nameCacheKey, sellerReuseCount);
+      }
+      if (sellerReuseCount > 2) {
+        isConfirmedAgent = true;
+        confirmedAgentReason = `продавец "${sellerName}" уже на ${sellerReuseCount} других объявлениях в базе`;
+      }
+    }
+
     // Не смогли ни одним способом посчитать число объявлений
     // продавца — либо реальный сбой сети/блокировки сайта (см.
     // detailsFetchFailed и историю с OLX 403 от 11.08.2026), либо OLX
@@ -415,9 +487,9 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
         sellerCheckUnavailable = true;
       }
     }
-    if (!isConfirmedAgent && item.seller_is_organization) {
+    if (!isConfirmedAgent && (item.seller_is_organization || detailsSellerIsOrganization)) {
       isConfirmedAgent = true;
-      confirmedAgentReason = 'аккаунт организации';
+      confirmedAgentReason = 'аккаунт организации / бизнес-аккаунт';
     }
     // Realting rent: страница объявления явно сказала "Агентство" —
     // такое же надёжное подтверждение, как organization-поле у Uybor.
@@ -439,7 +511,11 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
     // собственником по умолчанию, а откладываем ниже через
     // sellerCheckUnavailable — как и для OLX при сбоях проверки.
     const isConfirmedOwner =
-      !isConfirmedAgent && item.source === 'realting' && item.realting_owner_confirmed === true;
+      !isConfirmedAgent &&
+      ((item.source === 'realting' && item.realting_owner_confirmed === true) ||
+        (item.source === 'uybor' && item.seller_is_owner === true) ||
+        (item.source === 'joymee' && detailsSellerIsOwner === true) ||
+        (item.source === 'olx' && sellerListingsCount !== null && sellerListingsCount <= SELLER_LISTINGS_AGENT_THRESHOLD));
     if (
       !isConfirmedAgent &&
       !isConfirmedOwner &&
@@ -502,6 +578,19 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
         phone: null,
       };
       label = { text: 'Скорее всего собственник', kind: 'unchecked' };
+      if (sourceName === 'olx') {
+        const aiRes = await classifyOlxUncheckedWithFreeAi(rawText, sellerName);
+        if (aiRes?.seller_type === 'agent') {
+          isConfirmedAgent = true;
+          classification.seller_type = 'agent';
+          classification.confidence = 'medium';
+          label = { text: `Агентство (AI: ${aiRes.provider})`, kind: 'agent' };
+        } else if (aiRes?.seller_type === 'owner') {
+          classification.seller_type = 'owner';
+          classification.confidence = 'medium';
+          label = { text: `Собственник (AI: ${aiRes.provider})`, kind: 'owner' };
+        }
+      }
     } else {
       try {
         classification = await classifyListing(rawText, sellerName);
@@ -751,6 +840,7 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
     // column of 'listings' in the schema cache" — то есть ничего с
     // realting вообще не сохранялось и не уходило в Telegram.
     delete listing.realting_owner_confirmed;
+    delete listing.seller_is_owner;
 
     const saved = await saveListing(listing, existingById);
     if (!saved) {
@@ -796,6 +886,12 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
       continue;
     }
 
+    if (sourceName !== 'olx' && label.kind !== 'owner') {
+      await markNotified(listing.id);
+      console.log(`[${sourceLabel}] пропускаю отправку в Telegram — не подтверждённый собственник (${label.kind}): ${listing.title}`);
+      continue;
+    }
+
     try {
       // Раньше тут ещё был notifyNewListing() — отправка ВСЕХ объявлений
       // (любого типа) в основной чат без привязки к теме. Убрали: он
@@ -826,7 +922,8 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
   if (sellerCheckedCount >= 5 && sellerLinkMissingCount / sellerCheckedCount > 0.3) {
     await notifyAlert(
       `⚠️ [${sourceLabel}] не найдена ссылка на профиль продавца у ${sellerLinkMissingCount} из ${sellerCheckedCount} объявлений. ` +
-      `Похоже, OLX поменял вёрстку — проверка "риэлтор по числу объявлений" может массово не срабатывать. Нужно проверить scrapers/olx.js.`
+      `Похоже, OLX поменял вёрстку — проверка "риэлтор по числу объявлений" может массово не срабатывать. Нужно проверить scrapers/olx.js.`,
+      { key: `olx_seller_selector_${sourceName}` }
     );
   }
 }
@@ -867,85 +964,81 @@ const JOYMEE_PROPERTY_TYPES = ['apartment', 'house', 'commercial'];
 // обрабатываются оба типа сделки подряд в одном процессе (напр. для
 // локального запуска или ручного workflow_dispatch без matrix).
 const DEAL_TYPE_FILTER = process.env.DEAL_TYPE_FILTER || null;
+const SOURCE_GROUP = process.env.SOURCE_GROUP || null; // 'olx' | 'uybor_joymee' | 'realting' | null (все)
 const RUN_SALE = DEAL_TYPE_FILTER !== 'rent';
 const RUN_RENT = DEAL_TYPE_FILTER !== 'sale';
+const RUN_OLX = !SOURCE_GROUP || SOURCE_GROUP === 'olx';
+const RUN_UYBOR = !SOURCE_GROUP || SOURCE_GROUP === 'uybor_joymee';
+const RUN_JOYMEE = !SOURCE_GROUP || SOURCE_GROUP === 'uybor_joymee';
+const RUN_REALTING = (!SOURCE_GROUP || SOURCE_GROUP === 'realting') && REALTING_ENABLED;
+const RUN_DOMTUT = (!SOURCE_GROUP || SOURCE_GROUP === 'domtut') && DOMTUT_ENABLED;
 
 async function main() {
-  if (DEAL_TYPE_FILTER) {
-    console.log(`Прогон ограничен DEAL_TYPE_FILTER=${DEAL_TYPE_FILTER}`);
+  if (DEAL_TYPE_FILTER || SOURCE_GROUP) {
+    console.log(`Прогон ограничен: DEAL_TYPE_FILTER=${DEAL_TYPE_FILTER || 'all'}, SOURCE_GROUP=${SOURCE_GROUP || 'all'}`);
   }
 
   // Продажа — в приоритете, проверяем её первой в каждом цикле
   if (RUN_SALE) {
-    for (const propertyType of OLX_PROPERTY_TYPES) {
-      await processSource(fetchOlxListings, fetchOlxDetails, 'olx', 'sale', fetchOlxSellerListingsCount, propertyType);
-      await olxDelay();
+    if (RUN_OLX) {
+      for (const propertyType of OLX_PROPERTY_TYPES) {
+        await processSource(fetchOlxListings, fetchOlxDetails, 'olx', 'sale', fetchOlxSellerListingsCount, propertyType);
+        await olxDelay();
+      }
     }
-    for (const propertyType of UYBOR_PROPERTY_TYPES) {
-      await processSource(fetchUyborListings, fetchUyborDetails, 'uybor', 'sale', null, propertyType);
+    if (RUN_UYBOR) {
+      for (const propertyType of UYBOR_PROPERTY_TYPES) {
+        await processSource(fetchUyborListings, fetchUyborDetails, 'uybor', 'sale', null, propertyType);
+      }
     }
-    if (REALTING_ENABLED) {
+    if (RUN_REALTING) {
       for (const propertyType of REALTING_PROPERTY_TYPES) {
         await processSource(fetchRealtingListings, fetchRealtingDetails, 'realting', 'sale', null, propertyType);
       }
     }
-    if (DOMTUT_ENABLED) {
+    if (RUN_DOMTUT) {
       for (const propertyType of DOMTUT_PROPERTY_TYPES) {
         await processSource(fetchDomtutListings, fetchDomtutDetails, 'domtut', 'sale', null, propertyType);
       }
     }
-    // Joymee: endpoint/поля подтверждены вживую 11.08.2026 (см. шапку
-    // scrapers/joymee.js) — продажа квартир/домов/коммерции (все три
-    // category/property_type подтверждены скриншотами DevTools). Фильтр
-    // "только собственники" реализован через advertiser_type в
-    // fetchJoymeeDetails (advertiser_type !== 1 → sellerNameLooksLikeAgent
-    // → агентства не уходят в Telegram, см. processSource выше).
-    for (const propertyType of JOYMEE_PROPERTY_TYPES) {
-      await processSource(fetchJoymeeListings, fetchJoymeeDetails, 'joymee', 'sale', null, propertyType);
+    if (RUN_JOYMEE) {
+      for (const propertyType of JOYMEE_PROPERTY_TYPES) {
+        await processSource(fetchJoymeeListings, fetchJoymeeDetails, 'joymee', 'sale', null, propertyType);
+      }
     }
   }
 
   if (RUN_RENT) {
-    for (const propertyType of OLX_PROPERTY_TYPES) {
-      await processSource(fetchOlxListings, fetchOlxDetails, 'olx', 'rent', fetchOlxSellerListingsCount, propertyType);
-      await olxDelay();
+    if (RUN_OLX) {
+      for (const propertyType of OLX_PROPERTY_TYPES) {
+        await processSource(fetchOlxListings, fetchOlxDetails, 'olx', 'rent', fetchOlxSellerListingsCount, propertyType);
+        await olxDelay();
+      }
     }
-    for (const propertyType of UYBOR_PROPERTY_TYPES) {
-      await processSource(fetchUyborListings, fetchUyborDetails, 'uybor', 'rent', null, propertyType);
+    if (RUN_UYBOR) {
+      for (const propertyType of UYBOR_PROPERTY_TYPES) {
+        await processSource(fetchUyborListings, fetchUyborDetails, 'uybor', 'rent', null, propertyType);
+      }
     }
-    if (REALTING_ENABLED) {
+    if (RUN_REALTING) {
       for (const propertyType of REALTING_PROPERTY_TYPES) {
         await processSource(fetchRealtingListings, fetchRealtingDetails, 'realting', 'rent', null, propertyType);
       }
     }
-    if (DOMTUT_ENABLED) {
+    if (RUN_DOMTUT) {
       for (const propertyType of DOMTUT_PROPERTY_TYPES) {
         await processSource(fetchDomtutListings, fetchDomtutDetails, 'domtut', 'rent', null, propertyType);
       }
     }
-    // Joymee-аренда: deal_type=2 подтверждён вживую 11.08.2026 (см.
-    // JOYMEE_DEAL_TYPE в scrapers/joymee.js), квартиры/дом/коммерция для
-    // аренды тоже все подтверждены (см. JOYMEE_CATEGORY.rent в
-    // scrapers/joymee.js).
-    for (const propertyType of JOYMEE_PROPERTY_TYPES) {
-      await processSource(fetchJoymeeListings, fetchJoymeeDetails, 'joymee', 'rent', null, propertyType);
+    if (RUN_JOYMEE) {
+      for (const propertyType of JOYMEE_PROPERTY_TYPES) {
+        await processSource(fetchJoymeeListings, fetchJoymeeDetails, 'joymee', 'rent', null, propertyType);
+      }
     }
   }
   console.log('Проверка завершена.');
 
-  // Автоматическая чистка по расписанию: раз в 15 минут, вместе со
-  // скрапингом. Удаляет только то, у чего уже есть сохранённый
-  // telegram_chat_id/telegram_message_id (новые объявления, помеченные
-  // агентом в этом же прогоне выше, или вручную кнопкой "Это агент" в
-  // Telegram). Старый мусор без сохранённого id сюда не попадает — для
-  // него нужен разовый backfill-from-telegram-export.js.
-  // Выполняется ТОЛЬКО в job'е sale (не в rent и не когда фильтр не
-  // задан вообще — тогда это единственный job, ему можно) — очередь
-  // агентских сообщений общая для sale и rent (запрос не фильтрует по
-  // dealType), и если оба параллельных job'а полезут удалять одни и те
-  // же сообщения одновременно, второй словит ложный "не удалось
-  // удалить" на том, что первый уже успешно удалил.
-  if (!DEAL_TYPE_FILTER || DEAL_TYPE_FILTER === 'sale') {
+  if ((!DEAL_TYPE_FILTER || DEAL_TYPE_FILTER === 'sale') && (!SOURCE_GROUP || SOURCE_GROUP === 'uybor_joymee')) {
     try {
       console.log('Автоочистка агентских сообщений...');
       const { totalCandidates, deleted, failed, withoutIdCount } = await cleanAgentBacklog({ quiet: true });

@@ -16,6 +16,8 @@ import { sortByPriority } from './_priority.js';
 
 const PAGE_SIZE_DEFAULT = 30;
 const PAGE_SIZE_MAX = 100;
+const LISTING_COLUMNS =
+  'id,source,deal_type,property_type,url,title,price,district,rooms,area,phone,label_kind,label_text,created_at,published_at,assigned_to,contacted,flagged_agent,notes,image_url,market_segment,seller_name,price_value,price_currency';
 
 export default async function handler(req, res) {
   if (req.method !== 'GET') {
@@ -32,7 +34,7 @@ export default async function handler(req, res) {
   const pageSize = Math.min(PAGE_SIZE_MAX, Math.max(1, Number(req.query.pageSize) || PAGE_SIZE_DEFAULT));
   const q = (req.query.q || '').trim();
 
-  let query = supabase.from('listings').select('*', { count: 'exact' });
+  let query = supabase.from('listings').select(LISTING_COLUMNS, { count: 'estimated' });
 
   const sort = req.query.sort; // 'new' (по умолчанию) | 'price_asc' | 'price_desc'
   if (sort === 'price_asc') {
@@ -48,9 +50,9 @@ export default async function handler(req, res) {
     query = query.gte('created_at', cutoff);
   }
 
-  // Агентства снова скрываем полностью, как и раньше. ?showAgents=true — для отладки.
+  // По умолчанию показываем ТОЛЬКО подтверждённых собственников. ?showAgents=true — для отладки.
   if (req.query.showAgents !== 'true') {
-    query = query.neq('label_kind', 'agent').neq('flagged_agent', true);
+    query = query.eq('label_kind', 'owner').neq('flagged_agent', true);
   }
 
   if (q) {
@@ -67,7 +69,7 @@ export default async function handler(req, res) {
     query = query.eq('property_type', req.query.type);
   }
   if (req.query.badge === 'owner') {
-    query = query.in('label_kind', ['owner', 'unchecked']);
+    query = query.eq('label_kind', 'owner');
   } else if (req.query.badge === 'unsure') {
     query = query.eq('label_kind', 'uncertain');
   }
@@ -144,6 +146,7 @@ export default async function handler(req, res) {
   }
 
   const total = count ?? data.length;
+  res.setHeader('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=120');
   res.status(200).json({
     items: sort === 'price_asc' || sort === 'price_desc' ? data : sortByPriority(data),
     total,
