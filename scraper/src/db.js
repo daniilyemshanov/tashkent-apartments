@@ -113,9 +113,20 @@ export async function saveListing(listing, previousListing = null) {
         notified: previousListing.notified ?? false,
       }
     : { contacted: false };
-  // image_urls — только для альбома в Telegram, колонки в базе нет
-  // (в памяти у listing поле остаётся, отправка идёт после сохранения).
-  const { image_urls: _imageUrls, params_text: _paramsText, geo_coords: _geoCoords, ...listingForDb } = listing;
+  // Служебные/runtime-поля (для альбома, карты и классификации в прогоне)
+  // не пишем в таблицу listings, чтобы upsert не падал из-за лишних ключей.
+  const {
+    image_urls: _imageUrls,
+    params_text: _paramsText,
+    geo_coords: _geoCoords,
+    seller_is_organization: _sellerIsOrg,
+    seller_is_owner: _sellerIsOwner,
+    realting_owner_confirmed: _realtingOwnerConfirmed,
+    phone_from_api: _phoneFromApi,
+    phone_from_details: _phoneFromDetails,
+    raw_district: _rawDistrict,
+    ...listingForDb
+  } = listing;
   const payload = { ...listingForDb, ...preserved };
   const { error } = await supabase.from('listings').upsert(payload, { onConflict: 'id' });
   if (error) {
