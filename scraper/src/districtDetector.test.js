@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { detectDistrict, detectByCoords, pointInPolygon, findNearestMetro, resolvePreciseCoords } from './districtDetector.js';
+import { detectDistrict, detectByCoords, pointInPolygon, findNearestMetro, resolvePreciseCoords, normalizeUzGeoText } from './districtDetector.js';
 import { DISTRICTS, normalizeDistrict } from './districts.js';
 
 test('detectDistrict resolves all 12 Tashkent districts by metro stations (RU + UZ)', () => {
@@ -156,4 +156,40 @@ test('resolvePreciseCoords prioritizes exact coords, then landmarks/ZhK/metro, t
   });
   assert.equal(distOnly.precision, 'district');
   assert.equal(distOnly.matchedLabel, null);
+});
+
+test('normalizeUzGeoText and Uzbek LAT/CYR + declensions work for detectDistrict and resolvePreciseCoords', () => {
+  assert.equal(normalizeUzGeoText("Дўрмон йўли, Мирзо Улуғбек"), 'dormon yoli mirzo ulugbek');
+  assert.equal(normalizeUzGeoText("Do'rmon yo'li, Mirzo Ulug‘bek"), 'dormon yoli mirzo ulugbek');
+
+  // Склонения (-da, -dagi, -ga, -dan) на латинице и кириллице
+  assert.equal(detectDistrict({ title: 'Chilonzordagi 2 xonali kvartira sotiladi' }), 'Чиланзарский');
+  assert.equal(detectDistrict({ title: 'Yunusobodga yaqin 3 xonali uy' }), 'Юнусабадский');
+  assert.equal(detectDistrict({ title: 'Sergelidan yangi dom' }), 'Сергелийский');
+  assert.equal(detectDistrict({ title: 'Янгиҳаётда 2 хонали уй сотилади' }), 'Янгихаётский');
+  assert.equal(detectDistrict({ title: 'Миробод тумани, Ойбек бекати ёнида' }), 'Мирабадский');
+  assert.equal(detectDistrict({ address: "Shayxontohur tumani, Chorsu bozori" }), 'Шайхантахурский');
+  assert.equal(detectDistrict({ title: 'Мирзо Улуғбек, Қорасув 4 мавзесида' }), 'Мирзо-Улугбекский');
+
+  // Смешанные RU+UZ тексты и точные координаты ориентиров
+  const ttzUz = resolvePreciseCoords({
+    title: 'TTZ-4ga yaqin 1 xonali kvartira sotiladi',
+    district: 'Мирзо-Улугбекский',
+  });
+  assert.equal(ttzUz.precision, 'landmark');
+  assert.equal(ttzUz.matchedLabel, 'ТТЗ-4');
+
+  const qorasuvUz = resolvePreciseCoords({
+    description: 'Qorasuv 1 mavzesida 2 xonali kvartira',
+    district: 'Мирзо-Улугбекский',
+  });
+  assert.equal(qorasuvUz.precision, 'landmark');
+  assert.equal(qorasuvUz.matchedLabel, 'Карасу-1');
+
+  const chilonzorMetroUz = resolvePreciseCoords({
+    address: 'Chilonzor metro bekati yonida',
+    district: 'Чиланзарский',
+  });
+  assert.equal(chilonzorMetroUz.precision, 'landmark');
+  assert.equal(chilonzorMetroUz.matchedLabel, 'м. Чиланзар');
 });

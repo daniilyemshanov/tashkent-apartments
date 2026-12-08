@@ -9,25 +9,43 @@ const DISTRICTS_GEOJSON = JSON.parse(
   readFileSync(new URL('./data/tashkent_districts.geojson', import.meta.url), 'utf8')
 );
 
-function normalizeText(str) {
-  return String(str || '')
+const CYR_TO_LAT = {
+  а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'yo', ж: 'j', з: 'z',
+  и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r',
+  с: 's', т: 't', у: 'u', ф: 'f', х: 'x', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'sh',
+  ъ: '', ы: 'i', ь: '', э: 'e', ю: 'yu', я: 'ya',
+  ў: 'o', қ: 'q', ғ: 'g', ҳ: 'h',
+};
+
+/**
+ * Нормализация текста (RU + UZ латиница/кириллица) для гео-поиска:
+ *  - нижний регистр и удаление всех вариантов апострофов;
+ *  - транслитерация русской и узбекской кириллицы в единую латиницу;
+ *  - очистка пунктуации.
+ */
+export function normalizeUzGeoText(str) {
+  const lower = String(str || '')
     .toLowerCase()
-    .replace(/ё/g, 'е')
     .replace(/['‘’ʻʼ`]/g, '')
-    .replace(/[«»".,/\\()[\]:;!?]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/[«»".,/\\()[\]:;!?]/g, ' ');
+  let out = '';
+  for (const ch of lower) {
+    out += CYR_TO_LAT[ch] ?? ch;
+  }
+  return out.replace(/\s+/g, ' ').trim();
 }
 
 function escapeRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const UZ_SUFFIX = '(?:dagi|larda|lardan|larga|lar|dan|tan|ning|lik|da|ga|ka|qa|ni|li)?';
+
 function compilePatterns(phrases) {
   return phrases.map((phrase) => {
-    const norm = normalizeText(phrase);
+    const norm = normalizeUzGeoText(phrase);
     const body = escapeRegex(norm).replace(/\\-| /g, '[\\s-]+');
-    return new RegExp(`(?:^|[^a-zа-я0-9])${body}(?=$|[^a-zа-я0-9])`, 'i');
+    return new RegExp(`(?:^|[^a-z0-9])${body}${UZ_SUFFIX}(?=$|[^a-z0-9])`, 'i');
   });
 }
 
@@ -39,9 +57,10 @@ const SPECIFIC_OVERRIDES = [
   {
     canonical: 'Чиланзарский',
     patterns: compilePatterns([
-      'метро мирзо улугбек', 'м мирзо улугбек', 'ст м мирзо улугбек', 'metro mirzo ulugbek', 'm mirzo ulugbek',
+      'метро мирзо улугбек', 'м мирзо улугбек', 'ст м мирзо улугбек',
+      'metro mirzo ulugbek', 'm mirzo ulugbek', 'mirzo ulugbek metro', 'mirzo ulugbek bekati',
       'метро алмазар', 'м алмазар', 'ст м алмазар', 'metro almazar',
-      'метро олмазор', 'м олмазор', 'ст м олмазор', 'metro olmazor',
+      'метро олмазор', 'м олмазор', 'ст м олмазор', 'metro olmazor', 'olmazor metro', 'olmazor bekati',
     ]),
   },
   {
@@ -75,10 +94,11 @@ const DISTRICT_LANDMARKS = [
   {
     canonical: 'Чиланзарский',
     patterns: compilePatterns([
-      // Метро
+      // Названия района (UZ LAT/CYR) и метро
+      'chilonzor', 'chilanzar', 'чилонзор', 'чиланзар',
       'новза', 'novza', 'хамза', 'xamza', 'hamza',
-      'метро чиланзар', 'м чиланзар', 'метро чилонзор',
-      'бунедкор', 'бунёдкор', 'bunyodkor',
+      'метро чиланзар', 'м чиланзар', 'метро чилонзор', 'chilonzor metro', 'chilonzor bekati',
+      'бунедкор', 'бунёдкор', 'bunyodkor', 'bunyodkor shoh kochasi',
       'дружба народов', 'халклар дустлиги', 'xalqlar dostligi', 'khalqlar dustligi',
       'миллий бог', 'milliy bog', 'национальный парк',
       // Ориентиры, массивы, улицы, ТРЦ, ЖК
@@ -106,11 +126,12 @@ const DISTRICT_LANDMARKS = [
   {
     canonical: 'Мирзо-Улугбекский',
     patterns: compilePatterns([
-      // Метро
+      // Названия района (UZ LAT/CYR) и метро
+      'mirzo ulugbek', 'мирзо улугбек', 'мирзо улуғбек',
       'буюк ипак йули', 'буйук ипак йули', 'buyuk ipak yoli', 'buyuk ipak yuli',
       'максим горький', 'максима горького', 'maksim gorkiy', 'м горький', 'м горького',
       'пушкин', 'пушкина', 'пушкинская', 'pushkin',
-      'хамид алимджан', 'хамида алимджана', 'hamid olimjon', 'xamid olimjon',
+      'хамид алимджан', 'хамида алимджана', 'hamid olimjon', 'xamid olimjon', 'олимжон',
       // Ориентиры, массивы, улицы, вузы, ЖК
       'дархан', 'darxon', 'darhan',
       'ц-1', 'ц1', 'ц-2', 'ц2', 'c-1', 'c1', 'c-2', 'c2',
@@ -135,11 +156,12 @@ const DISTRICT_LANDMARKS = [
   {
     canonical: 'Мирабадский',
     patterns: compilePatterns([
-      // Метро
-      'ойбек', 'айбек', 'oybek', 'aybek',
+      // Названия района (UZ LAT/CYR) и метро
+      'mirobod', 'mirabad', 'миробод', 'мирабад',
+      'ойбек', 'айбек', 'oybek', 'aybek', 'oybek bekati',
       'минг урик', 'мингурик', 'ming orik', 'ming urik',
       'космонавтов', 'космонавтлар', 'kosmonavtlar', 'kosmonavtov',
-      'метро ташкент', 'м ташкент', 'metro tashkent', 'metro toshkent', 'северный вокзал',
+      'метро ташкент', 'м ташкент', 'metro tashkent', 'metro toshkent', 'toshkent bekati', 'северный вокзал',
       // Ориентиры, массивы, улицы, ЖК
       'госпитальный', 'госпиталка', 'мирабадский базар', 'gospital',
       'нукусская', 'улица нукус', 'ул нукус',
@@ -157,7 +179,8 @@ const DISTRICT_LANDMARKS = [
   {
     canonical: 'Яккасарайский',
     patterns: compilePatterns([
-      // Ориентиры, массивы, улицы, ЖК
+      // Названия района и ориентиры
+      'yakkasaroy', 'yakasaroy', 'яккасарой', 'яккасарай',
       'шота руставели', 'руставели', 'shota rustaveli', 'rustaveli',
       'бабура', 'бобур', 'бобура', 'bobur', 'babur',
       'глинка', 'glinka',
@@ -175,7 +198,8 @@ const DISTRICT_LANDMARKS = [
   {
     canonical: 'Юнусабадский',
     patterns: compilePatterns([
-      // Метро
+      // Названия района (UZ LAT/CYR) и метро
+      'yunusobod', 'yunusabad', 'юнусобод', 'юнусабад',
       'бодомзор', 'бадамзар', 'bodomzor', 'badamzar',
       'минор', 'minor',
       'шахристан', 'шахристанская', 'shahriston', 'shaxriston', 'хабиб абдуллаев',
@@ -197,8 +221,9 @@ const DISTRICT_LANDMARKS = [
   {
     canonical: 'Шайхантахурский',
     patterns: compilePatterns([
-      // Метро
-      'чорсу', 'chorsu',
+      // Названия района (UZ LAT/CYR) и метро
+      'shayxontohur', 'shayxontoxur', 'shaykhantakhur', 'шайхонтохур', 'шайхонтоҳур', 'шайхантахур',
+      'чорсу', 'chorsu', 'chorsu bozori', 'chorsu bekati',
       'тинчлик', 'tinchlik',
       'пахтакор', 'paxtakor',
       'алишер навои', 'алишера навои', 'alisher navoiy', 'navoiy',
@@ -220,8 +245,9 @@ const DISTRICT_LANDMARKS = [
   {
     canonical: 'Учтепинский',
     patterns: compilePatterns([
-      // Ориентиры, массивы, улицы, ЖК
-      'фархадский базар', 'фархадский', 'фархад', 'farhod', 'farxod',
+      // Названия района (UZ LAT/CYR) и ориентиры
+      'uchtepa', 'учтепа',
+      'фархадский базар', 'фархадский', 'фархад', 'farhod', 'farxod', 'farhod bozori',
       'изза', 'izza',
       'назарбек', 'nazarbek',
       'бешкайрагач', 'beshqayragoch',
@@ -237,8 +263,9 @@ const DISTRICT_LANDMARKS = [
   {
     canonical: 'Яшнабадский',
     patterns: compilePatterns([
-      // Метро
-      'дустлик', 'dostlik', 'dustlik',
+      // Названия района (UZ LAT/CYR) и метро
+      'yashnobod', 'yashnabad', 'яшнобод', 'яшнабад',
+      'дустлик', 'dostlik', 'dustlik', 'dostlik bekati',
       'чкалов', 'чкалова', 'chkalov',
       'машинасозлар', 'машсозлар', 'mashinasozlar',
       'ташсельмаш', 'tashselmash',
@@ -260,7 +287,8 @@ const DISTRICT_LANDMARKS = [
   {
     canonical: 'Алмазарский',
     patterns: compilePatterns([
-      // Ориентиры, массивы, улицы, ЖК
+      // Названия района (UZ LAT/CYR) и ориентиры
+      'olmazor', 'almazar', 'олмазор', 'алмазар',
       'каракамыш', 'коракамиш', 'qoraqamish', 'karakamish',
       'ташми', 'новый ташми', 'toshmi',
       'медгородок', 'вузгородок', 'шифокорлар', 'shifokorlar',
@@ -276,7 +304,8 @@ const DISTRICT_LANDMARKS = [
   {
     canonical: 'Янгихаётский',
     patterns: compilePatterns([
-      // Ориентиры, массивы, ЖК
+      // Названия района (UZ LAT/CYR) и ориентиры
+      'yangihayot', 'yangi hayot', 'янгихаёт', 'янгиҳаёт', 'янгихает',
       'дустлик-2', 'дустлик 2', 'dostlik 2',
       'йолдош', 'йулдош', 'yoldosh',
       'чарогбон', 'charogbon',
@@ -288,7 +317,8 @@ const DISTRICT_LANDMARKS = [
   {
     canonical: 'Сергелийский',
     patterns: compilePatterns([
-      // Метро
+      // Названия района (UZ LAT/CYR) и метро
+      'sergeli', 'сергели',
       'чоштепа', 'choshtepa',
       'бекат 1', 'бекат 2', 'бекат 3', 'бекат 4', 'бекат 5', 'bekat 1', 'bekat 2', 'bekat 3', 'bekat 4', 'bekat 5',
       'турон', 'turon',
@@ -306,9 +336,10 @@ const DISTRICT_LANDMARKS = [
   {
     canonical: 'Бектемирский',
     patterns: compilePatterns([
-      // Ориентиры, массивы, ТРЦ
+      // Названия района (UZ LAT/CYR) и ориентиры
+      'bektemir', 'бектемир',
       'водник', 'vodnik',
-      'куйлюк', 'qoyliq', 'kuyluk',
+      'куйлюк', 'qoyliq', 'kuyluk', 'qoyliq bozori',
       'трц compass', 'тц компас', 'компас', 'compass',
       'фуд сити', 'food city',
       'рохат', 'rohat',
@@ -346,7 +377,7 @@ function stripProximityPhrases(text) {
 }
 
 function matchFromList(list, text) {
-  const hay = normalizeText(text);
+  const hay = normalizeUzGeoText(text);
   if (!hay) return null;
   for (const { canonical, patterns } of list) {
     for (const re of patterns) {
@@ -466,7 +497,7 @@ export const TASHKENT_METRO_STATIONS = [
   { name: 'Миллий Бог', lat: 41.3019, lng: 69.2356, aliases: ['миллий бог', 'milliy bog'] },
   { name: 'Новза', lat: 41.2916, lng: 69.2229, aliases: ['новза', 'хамза', 'novza'] },
   { name: 'Мирзо Улугбек', lat: 41.2818, lng: 69.2127, aliases: ['метро мирзо улугбек', 'м мирзо улугбек', 'metro mirzo ulugbek'] },
-  { name: 'Чиланзар', lat: 41.2721, lng: 69.2039, aliases: ['метро чиланзар', 'м чиланзар', 'метро чилонзор'] },
+  { name: 'Чиланзар', lat: 41.2721, lng: 69.2039, aliases: ['метро чиланзар', 'м чиланзар', 'метро чилонзор', 'chilonzor metro', 'chilonzor bekati', 'chilonzor metro bekati'] },
   { name: 'Алмазар', lat: 41.2602, lng: 69.1932, aliases: ['метро алмазар', 'м алмазар', 'метро олмазор', 'metro olmazor'] },
   { name: 'Чоштепа', lat: 41.2468, lng: 69.1955, aliases: ['чоштепа', 'choshtepa'] },
   { name: 'Узгариш', lat: 41.2364, lng: 69.2032, aliases: ['узгариш', 'ozgarish'] },
@@ -604,7 +635,12 @@ const LANDMARK_COORDS = [
   { label: 'Шота Руставели', lat: 41.2865, lng: 69.2595, aliases: ['шота руставели', 'руставели', 'rustaveli'] },
   { label: 'Мегапланет', lat: 41.3672, lng: 69.2912, aliases: ['мегапланет', 'мега планет', 'универсам', 'megaplanet'] },
   // Станции метро (добавляются автоматически)
-  ...TASHKENT_METRO_STATIONS.map((s) => ({ label: `м. ${s.name}`, lat: s.lat, lng: s.lng, aliases: s.aliases })),
+  ...TASHKENT_METRO_STATIONS.map((s) => ({
+    label: `м. ${s.name}`,
+    lat: s.lat,
+    lng: s.lng,
+    aliases: [...s.aliases, `${s.name} metro`, `${s.name} bekati`],
+  })),
 ].map((entry) => ({
   ...entry,
   patterns: compilePatterns(entry.aliases),
@@ -640,7 +676,7 @@ export function resolvePreciseCoords(listing = {}) {
     stripProximityPhrases(listing.description || listing.raw_text || ''),
   ];
   for (const field of fields) {
-    const hay = normalizeText(field);
+    const hay = normalizeUzGeoText(field);
     if (!hay) continue;
     for (const entry of LANDMARK_COORDS) {
       if (entry.patterns.some((re) => re.test(hay))) {
