@@ -22,6 +22,8 @@
 // текста объявления (в памяти на момент отправки). Если не нашли —
 // строка просто не выводится, ничего не выдумываем.
 
+import { resolvePreciseCoords, findNearestMetro } from './districtDetector.js';
+
 export const MAX_PHOTOS = 10; // лимит Telegram на один альбом
 
 /**
@@ -43,7 +45,7 @@ export function parseFloors(...texts) {
     // этаж 3/9 | этаж: 3 из 9 | этаж - 3 / 9
     /(?:этаж|qavat|эт\.?)\s*[:\-–]?\s*(\d{1,2})\s*(?:\/|из|dan|-й из)\s*(\d{1,2})/i,
     // 3/9 этаж | 3/9 эт | 3/9 qavat | 3 из 9 этаж
-    /(\d{1,2})\s*(?:\/|из|dan)\s*(\d{1,2})\s*(?:-?\s*)?(?:этаж|эт\b|qavat)/i,
+    /(\d{1,2})\s*(?:\/|из|dan)\s*(\d{1,2})\s*(?:-?\s*)?(?:этаж|эт\.?|qavat)/i,
     // 3 этаж из 9 | 3-этаж 9-этажного | 3-й этаж в 9-этажном
     /(\d{1,2})\s*-?\s*(?:й\s*)?(?:этаж|qavat)\w*\s*(?:из|в|dan)?\s*(\d{1,2})\s*-?\s*(?:этажн|qavatli)/i,
     /(\d{1,2})\s*-?\s*(?:й\s*)?этаж\w*\s*из\s*(\d{1,2})/i,
@@ -167,12 +169,84 @@ export function parseParams(paramsText) {
   const floorsTotal = num(paramValue(paramsText, 'этажность|этажей'));
   const rooms = num(paramValue(paramsText, 'количество комнат|комнат'));
   const area = num(paramValue(paramsText, 'общая площадь|площадь(?! кухни)'));
+  const livingArea = num(paramValue(paramsText, 'жилая площадь'));
+  const kitchenArea = num(paramValue(paramsText, 'площадь кухни'));
   return {
     floor: floor >= 1 && floor <= 60 ? floor : null,
     floorsTotal: floorsTotal >= 1 && floorsTotal <= 60 ? floorsTotal : null,
     rooms: rooms >= 1 && rooms <= 20 ? rooms : null,
     area: area > 0 && area < 2000 ? area : null,
+    livingArea: livingArea > 0 && livingArea < 2000 ? livingArea : null,
+    kitchenArea: kitchenArea > 0 && kitchenArea < 500 ? kitchenArea : null,
   };
+}
+
+/**
+ * Извлекает компактные характеристики квартиры (без выдумывания пустых полей):
+ * ремонт, материал дома, мебель, техника, условия сделки.
+ */
+export function extractCompactSpecs(listing) {
+  const params = listing.params_text || '';
+  const text = `${params}\n${listing.title || ''}\n${listing.raw_text || ''}`;
+  const low = text.toLowerCase();
+  const specs = [];
+
+  if (listing.market_segment === 'new_build') specs.push('новостройка');
+  else if (listing.market_segment === 'secondary') specs.push('вторичка');
+
+  // Материал / тип строения
+  const buildingParam = paramValue(params, 'тип строения|тип дома|материал');
+  if (buildingParam && /кирпич|панел|монолит|блок|шлакоблок/i.test(buildingParam)) {
+    specs.push(buildingParam.toLowerCase());
+  } else if (/кирпич|g['’]?isht/i.test(low)) specs.push('кирпич');
+  else if (/монолит|monolit/i.test(low)) specs.push('монолит');
+  else if (/панел|panel/i.test(low)) specs.push('панель');
+  else if (/газоблок|пеноблок/i.test(low)) specs.push('газоблок');
+
+  // Состояние / ремонт
+  let condition = paramValue(params, 'ремонт|состояние');
+  if (!condition) {
+    if (/дизайнерск/.test(low)) condition = 'дизайнерский ремонт';
+    else if (/евро\s?ремонт|euro\s?remont|evro\s?remont|еврорем/.test(low)) condition = 'евроремонт';
+    else if (/требует\s+ремонт|без\s+ремонта|нужен\s+ремонт/.test(low)) condition = 'требует ремонта';
+    else if (/чернов|коробк|самоотделк|qora\s*suvoq/.test(low)) condition = 'черновая/коробка';
+    else if (/косметическ/.test(low)) condition = 'косметика';
+    else if (/(?:с|после|свежий|капитальный)\s+ремонт|ремонтом|отремонтирован|ta['’]?mirli/.test(low)) condition = 'с ремонтом';
+  }
+  if (condition) specs.push(condition.toLowerCase());
+
+  // Мебель и техника
+  const furnitureParam = paramValue(params, 'меблирован|мебел');
+  if (furnitureParam) {
+    if (/^(да|есть|yes)/i.test(furnitureParam)) specs.push('с мебелью');
+    else if (/^(нет|no)/i.test(furnitureParam)) specs.push('без мебели');
+  } else if (/без\s+мебел|не\s+меблирован|пустая/.test(low)) specs.push('без мебели');
+  else if (/с\s+мебел|меблирован|мебелью|мебель\s+есть|jihozlar|мебель\s+и\s+техник/.test(low)) specs.push('с мебелью');
+
+  const appliances = [];
+  if (/кондиционер|conditsioner|konditsioner/.test(low)) appliances.push('кондиционер');
+  if (/холодильник|xolodilnik/.test(low)) appliances.push('холодильник');
+  if (/стиральн|kir yuvish/.test(low)) appliances.push('стиралка');
+  if (/посудомоечн/.test(low)) appliances.push('посудомойка');
+  if (appliances.length) specs.push(`техника (${appliances.slice(0, 3).join(', ')})`);
+
+  // Условия сделки
+  if (listing.urgency_phrase || /(?:^|[^а-яёa-z])(?:срочно|zudlik|shoshilinch)/i.test(low)) specs.push('срочно');
+  if (
+    /торг\s+уместен|уместен\s+торг|возможен\s+торг|торг(?:\s+есть)?\b(?!\s+не)|kelishamiz/.test(low) &&
+    !/без\s+торг|торга\s+нет|торг\s+не/.test(low)
+  ) {
+    specs.push('торг');
+  }
+  if (listing.deal_type === 'sale') {
+    if (/ипотек|ipoteka/.test(low)) specs.push('ипотека');
+    if (/рассрочк|bo['’]?lib\s+to['’]?lash/.test(low)) specs.push('рассрочка');
+  }
+  if (/без\s+комисси|безмаклер|без\s+маклер|без\s+посредник|vositachi\s+bo['’]?lmagan/.test(low)) {
+    specs.push('без комиссии');
+  }
+
+  return specs;
 }
 
 /**
@@ -295,6 +369,7 @@ export function cleanDescription(listing) {
   text = text
     .replace(/https?:\/\/\S+/g, ' ')
     .replace(/\.css-[\w-]+\s*\{[^{}]*\}?/g, ' ')
+    .replace(/Пожалуйста,\s*скажите продавцу[^]*?Realting\.uz/gi, ' ')
     .replace(/(?:\+?\d[\d\s().-]{7,}\d)/g, ' ') // телефоны
     .replace(/#[\p{L}\d_]+/gu, ' ')
     .replace(/^\s*Описание\s*/i, '')
@@ -307,6 +382,9 @@ export function cleanDescription(listing) {
     .replace(/([.,;!])(?:\s*[.,;!])+/g, '$1')
     .replace(/\s{2,}/g, ' ')
     .trim();
+  if (/\bcookies?\b|улучшить производительность сайта|статистических показателей использования сайта/i.test(text)) {
+    return '';
+  }
   return text;
 }
 
@@ -339,68 +417,94 @@ export function buildPostCaption(listing) {
   const floorsTotal = fromParams.floorsTotal ?? fromText.floorsTotal;
   const rooms = listing.rooms ?? fromParams.rooms ?? fromText.rooms ?? null;
   const areaValue = listing.area ?? fromParams.area;
+  const areaNum = areaValue ? Number(areaValue) : null;
+  const areaStr = areaNum && Number.isFinite(areaNum)
+    ? `${Number.isInteger(areaNum) ? areaNum : String(areaNum).replace('.', ',')} м²`
+    : null;
 
-  const segmentTag =
-    listing.market_segment === 'new_build'
-      ? '#новостройка'
-      : listing.market_segment === 'secondary'
-        ? '#вторичка'
-        : null;
-  const dealTag = listing.deal_type === 'sale' ? '#продажа' : listing.deal_type === 'rent' ? '#аренда' : null;
-  const typeTag =
-    listing.property_type === 'house' ? '#дом' : listing.property_type === 'commercial' ? '#коммерция' : null;
-  const headTags = [segmentTag, typeTag, dealTag].filter(Boolean).join(' ');
+  // 1. Заголовок и цена
+  const dealLabel = listing.deal_type === 'sale' ? '🏷️ Продажа' : listing.deal_type === 'rent' ? '🔑 Аренда' : '🏠 Объявление';
+  const typeLabel = listing.property_type === 'house' ? 'Дом' : listing.property_type === 'commercial' ? 'Коммерция' : null;
+  const headerParts = [dealLabel, typeLabel, rooms ? `${rooms}-комн` : null, areaStr].filter(Boolean);
 
-  const lines = ['🌟'];
-  if (headTags) lines.push(headTags);
-  if (listing.district) lines.push(`Ориентир: ${listing.district}`);
-  lines.push('');
-
-  const roomsLabel = listing.property_type === 'house' ? 'Комнат' : 'Комната';
-  const paramLines = [];
-  if (rooms) paramLines.push(`${roomsLabel}:${rooms}`);
-  if (floor) paramLines.push(`Этаж:${floor}`);
-  if (floorsTotal) paramLines.push(`Этажность:${floorsTotal}`);
-  const area = formatArea(areaValue);
-  if (area) paramLines.push(`Площадь:${area}`);
-  if (paramLines.length) lines.push(...paramLines, '');
-
-  const facts = extractFacts(listing);
-  if (facts.length) lines.push(...facts, '');
-
-  // Цена: в сумах добавляем примерный эквивалент в $, для продажи —
-  // цену за м².
-  let priceLine = `Цена : ${formatPrice(listing)}`;
+  let priceText = formatPrice(listing);
+  const extrasPrice = [];
   if (listing.price_currency === 'UZS') {
     const usd = toUsdApprox(listing.price_value, 'UZS');
-    if (usd) priceLine += ` (≈ ${spaced(usd)} $)`;
+    if (usd) extrasPrice.push(`≈ $${spaced(usd)}`);
+  } else if (listing.price_currency === 'USD' && listing.price_value) {
+    priceText = `$${spaced(Number(listing.price_value))}`;
   }
-  lines.push(priceLine);
-  if (listing.deal_type === 'sale' && listing.price_per_sqm && listing.price_currency) {
-    const perSqmUsd = toUsdApprox(Number(listing.price_per_sqm), listing.price_currency);
-    if (perSqmUsd) lines.push(`≈ ${spaced(perSqmUsd)} $/м²`);
+  const perSqmRaw =
+    listing.price_per_sqm ||
+    (listing.deal_type === 'sale' && listing.price_value && areaNum ? Number(listing.price_value) / areaNum : null);
+  if (listing.deal_type === 'sale' && perSqmRaw && listing.price_currency) {
+    const perSqmUsd = toUsdApprox(Number(perSqmRaw), listing.price_currency);
+    if (perSqmUsd && Number.isFinite(perSqmUsd)) extrasPrice.push(`$${spaced(perSqmUsd)}/м²`);
   }
   const published = formatPublished(listing.published_at);
-  if (published) lines.push(`Опубликовано: ${published}`);
-  lines.push('');
+  const priceLine =
+    `💰 ${priceText}` +
+    (extrasPrice.length ? ` (${extrasPrice.join(' · ')})` : '') +
+    (published ? ` · ${published}` : '');
 
-  const bottomTags = [
-    rooms ? toHashtag(`${rooms}ком`) : null,
+  const lines = [headerParts.join(' · '), priceLine, ''];
+
+  // 2. Компактная строка параметров квартиры (только заполненные поля)
+  const floorPart =
+    floor && floorsTotal
+      ? `${floor}/${floorsTotal} эт.`
+      : floor
+        ? `${floor} эт.`
+        : floorsTotal
+          ? `${floorsTotal}-эт. дом`
+          : null;
+  const subAreas = [];
+  if (fromParams.livingArea) subAreas.push(`жилая ${fromParams.livingArea} м²`);
+  if (fromParams.kitchenArea) subAreas.push(`кухня ${fromParams.kitchenArea} м²`);
+  const specParts = [
+    floorPart,
+    subAreas.length ? subAreas.join(', ') : null,
+    ...extractCompactSpecs(listing),
+  ].filter(Boolean);
+  if (specParts.length) lines.push(`🏠 ${specParts.join(' · ')}`);
+
+  // 3. Локация и хештеги
+  const precise = resolvePreciseCoords(listing);
+  const metro = precise && precise.precision !== 'district' ? findNearestMetro(precise.lat, precise.lng) : null;
+  const locParts = [listing.district || null];
+  if (precise?.precision === 'landmark' && precise.matchedLabel) locParts.push(precise.matchedLabel);
+  if (metro && (!precise?.matchedLabel || !precise.matchedLabel.includes(metro.name))) {
+    locParts.push(`м. ${metro.name} (${metro.distanceMeters} м)`);
+  }
+  const locLine = locParts.filter(Boolean).join(' · ');
+  if (locLine) lines.push(`📍 ${locLine}`);
+
+  const tags = [
+    listing.deal_type === 'sale' ? '#продажа' : listing.deal_type === 'rent' ? '#аренда' : null,
+    listing.property_type === 'house' ? '#дом' : listing.property_type === 'commercial' ? '#коммерция' : '#квартира',
+    rooms ? toHashtag(`${rooms}комн`) : null,
     listing.district ? toHashtag(listing.district) : null,
   ]
     .filter(Boolean)
     .join(' ');
-  const tail = [];
-  if (bottomTags) tail.push(bottomTags);
-  tail.push('————————————————');
-  if (listing.seller_name) tail.push(`👤 ${listing.seller_name}`);
-  if (listing.phone) tail.push(`📞 ${formatPhone(listing.phone)}`);
-  tail.push(`🔗 ${listing.url}`);
+  if (tags) lines.push(tags);
+  lines.push('');
 
-  // Описание занимает всё, что осталось в лимите подписи (1024) —
-  // ссылка и телефон никогда не обрезаются.
-  const fixedLength = [...lines, ...tail].join('\n').length + 2 /* пустая строка */ + 4 /* "📝 " + запас */;
-  const description = fitDescription(cleanDescription(listing), CAPTION_LIMIT - fixedLength - 5);
+  // 4. Контакт и ссылка
+  const tail = [];
+  if (listing.seller_name) {
+    const ownerTag = listing.label_kind === 'owner' ? ' (собственник)' : '';
+    tail.push(`👤 ${listing.seller_name}${ownerTag}`);
+  } else if (listing.label_kind === 'owner') {
+    tail.push('👤 Собственник');
+  }
+  if (listing.phone) tail.push(`📞 ${formatPhone(listing.phone)}`);
+  if (listing.url) tail.push(`🔗 ${listing.url}`);
+
+  // 5. Описание занимает остаток лимита (1024), не обрезаясь посреди слова
+  const fixedLength = [...lines, ...tail].join('\n').length + 6;
+  const description = fitDescription(cleanDescription(listing), CAPTION_LIMIT - fixedLength);
   if (description) lines.push(`📝 ${description}`, '');
 
   return [...lines, ...tail].join('\n');
