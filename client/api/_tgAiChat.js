@@ -13,7 +13,7 @@ import { throwOnSupabaseError } from './_dbErrors.js';
 const SESSION_TTL_MS = 6 * 60 * 60 * 1000; // через 6 часов тишины диалог начинается заново
 const DAILY_LIMIT = Number(process.env.TG_AI_DAILY_LIMIT) || 30; // сообщений на человека в сутки (защита бюджета)
 const KEEP_MSGS = 8;
-const MAX_TG_BODY = 2600; // запас: ссылки под вариантами добавляют длину, лимит Telegram 4096
+const MAX_TG_CHARS = 4096; // жёсткий лимит Telegram на длину сообщения
 const RESET_RE = /^(сброс|новый|новая|заново|reset|new)$/i;
 
 const ERROR_TEXT = {
@@ -60,36 +60,56 @@ const hostLabel = (url) => {
   }
 };
 
-/** Ссылки под вариантом: источник (OLX и т. п.) и пост в нашей группе. */
+/** Ссылки под вариантом: источник (OLX и т. п.), пост в нашей группе и карта. */
 function linkLine(card) {
   const parts = [];
-  if (/^https?:\/\//.test(card.url || '')) parts.push(`🔗 <a href="${attr(card.url)}">${escapeHtml(hostLabel(card.url))}</a>`);
-  if (card.tg) parts.push(`💬 <a href="${attr(card.tg)}">Пост в группе</a>`);
-  if (card.map) parts.push(`📍 <a href="${attr(card.map)}">На карте</a>`);
-  return parts.join('  ·  ');
+  if (/^https?:\/\//.test(card.url || '')) parts.push(`<a href="${attr(card.url)}">${escapeHtml(hostLabel(card.url))}</a>`);
+  if (card.tg) parts.push(`<a href="${attr(card.tg)}">Пост в группе</a>`);
+  if (card.map) parts.push(`<a href="${attr(card.map)}">На карте</a>`);
+  return parts.join(' · ');
 }
 
 /**
  * Метки [id:…] в тексте заменяются ссылками прямо под соответствующим вариантом.
  * Карточки, которых ИИ в тексте не назвал, не добавляем; выдуманные id просто вырезаются.
+ * При превышении лимита Telegram (4096) убираем целые карточки с конца, не режа строки и HTML-теги.
  */
-function formatAnswer(replyRaw, cards, firstTurn) {
+export function formatAnswer(replyRaw, cards, firstTurn) {
   const byId = new Map((cards || []).map((c) => [c.id, c]));
-  // Режем ДО превращения в HTML (иначе можно разрезать тег <a> пополам, и Telegram отклонит сообщение)
-  let raw = replyRaw;
-  if (raw.length > MAX_TG_BODY) {
-    raw = raw.slice(0, MAX_TG_BODY);
-    raw = raw.slice(0, Math.max(raw.lastIndexOf('\n'), 0) || MAX_TG_BODY).replace(/\[(?:id|map):[^\]]*$/, '') + '…';
-  }
-  let body = escapeHtml(raw);
+  let body = escapeHtml(replyRaw);
+  // Восстанавливаем только парные однострочные <b>…</b> и <i>…</i>; одиночные теги убираем, чтобы не сломать HTML
+  body = body
+    .replace(/&lt;(b|i)&gt;([^\n]*?)&lt;\/\1&gt;/g, '<$1>$2</$1>')
+    .replace(/&lt;\/?(?:b|i)&gt;/g, '');
   body = body.replace(/[ \t]*\[id:([\w.-]+)\](?:\s*\[map:[^\]]*\])?/g, (_, id) => {
     const card = byId.get(id);
     const line = card && linkLine(card);
     return line ? `\n${line}` : '';
   });
   body = body.replace(/[ \t]*\[map:[^\]]*\]/g, '').replace(/\n{3,}/g, '\n\n').trim();
-  if (firstTurn) body += '\n\n<i>Продолжайте, отвечая (Reply) на это сообщение. Начать заново: /ai новый</i>';
-  return body;
+
+  const footer = firstTurn
+    ? '\n\n<i>Продолжайте, отвечая (Reply) на это сообщение. Начать заново: /ai новый</i>'
+    : '';
+  if (body.length + footer.length <= MAX_TG_CHARS) return body + footer;
+
+  const blocks = body.split('\n\n');
+  while (blocks.length > 1 && blocks.join('\n\n').length + footer.length > MAX_TG_CHARS) {
+    blocks.pop();
+  }
+  let trimmed = blocks.join('\n\n');
+  if (trimmed.length + footer.length > MAX_TG_CHARS) {
+    const lines = trimmed.split('\n');
+    while (lines.length > 1 && lines.join('\n').length + footer.length > MAX_TG_CHARS) {
+      lines.pop();
+    }
+    trimmed = lines.join('\n');
+    if (trimmed.length + footer.length > MAX_TG_CHARS) {
+      const max = Math.max(0, MAX_TG_CHARS - footer.length - 1);
+      trimmed = trimmed.slice(0, max).replace(/<[^>]*$/, '') + '…';
+    }
+  }
+  return trimmed + footer;
 }
 
 /**
