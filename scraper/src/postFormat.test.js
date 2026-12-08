@@ -1,7 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseArea, parseRooms } from './listingDetails.js';
-import { parseFloors, parseParams, extractCompactSpecs, cleanDescription, buildPostCaption } from './postFormat.js';
+import {
+  parseFloors,
+  parseParams,
+  extractCompactSpecs,
+  cleanDescription,
+  buildPostCaption,
+  detectRentFormat,
+  extractPriceRangeFromText,
+  extractLandmarkHint,
+  translateUzDescription,
+} from './postFormat.js';
 
 test('parseRooms and parseArea handle RU and UZ formats', () => {
   assert.equal(parseRooms('3-комнатная квартира на Юнусабаде'), 3);
@@ -91,4 +101,47 @@ test('cleanDescription strips cookie banner and Realting boilerplate', () => {
     }),
     ''
   );
+});
+
+test('buildPostCaption formats Uzbek student rent listing with price range, Mo\'ljal, and dictionary translation', () => {
+  const uzText =
+    "Talaba qizlar uchun ijaraga joy, joylarimiz bor. 750ming, 850ming, 1 million so'mlik variantlar bor. " +
+    "Hamma sharoitlar bor, metroga yaqin. Mo'ljal: Nizomiy universiteti.";
+
+  assert.deepEqual(detectRentFormat(uzText), { isBedspace: true, audience: 'для студенток' });
+
+  const range = extractPriceRangeFromText(uzText);
+  assert.equal(range.min, 750000);
+  assert.equal(range.max, 1000000);
+  assert.equal(range.label, 'от 750 тыс. до 1 млн сум');
+
+  assert.equal(extractLandmarkHint(uzText), 'Nizomiy universiteti');
+
+  const translated = translateUzDescription(uzText);
+  assert.ok(translated.includes('для студенток'));
+  assert.ok(translated.includes('место в аренду'));
+  assert.ok(translated.includes('есть свободные места'));
+  assert.ok(translated.includes('есть варианты по цене'));
+  assert.ok(translated.includes('все удобства есть'));
+  assert.ok(translated.includes('ориентир: Nizomiy universiteti'));
+
+  const caption = buildPostCaption({
+    deal_type: 'rent',
+    property_type: 'house',
+    price_value: 750000,
+    price_currency: 'UZS',
+    district: 'Чиланзарский',
+    title: 'Talaba qizlar uchun ijaraga joy',
+    raw_text: uzText,
+    phone: '+998901112233',
+    url: 'https://olx.uz/d/obyavlenie/student.html',
+  });
+
+  assert.ok(caption.includes('🔑 Аренда · Койко-место (для студенток)'));
+  assert.ok(!caption.includes('🔑 Аренда · Дом'));
+  assert.ok(caption.includes('💰 от 750 тыс. до 1 млн сум'));
+  assert.ok(caption.includes('📍 Чиланзарский · Nizomiy universiteti'));
+  assert.ok(caption.includes('#аренда #подселение #Чиланзарский'));
+  assert.ok(caption.includes('📝 есть свободные места'));
+  assert.ok(caption.length <= 1024);
 });

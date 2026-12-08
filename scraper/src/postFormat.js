@@ -336,6 +336,124 @@ export function extractFacts(listing) {
   return facts;
 }
 
+function formatUzsShort(val) {
+  if (val >= 1_000_000) {
+    const m = val / 1_000_000;
+    const str = Number.isInteger(m) ? String(m) : m.toFixed(1).replace(/\.0$/, '').replace('.', ',');
+    return `${str} млн`;
+  }
+  if (val >= 1_000) {
+    return `${Math.round(val / 1000)} тыс.`;
+  }
+  return String(Math.round(val));
+}
+
+/**
+ * Определяет формат аренды (койко-место / подселение) и аудиторию (для студенток / студентов / семьи).
+ */
+export function detectRentFormat(text) {
+  const low = String(text || '').toLowerCase().replace(/['‘’ʻʼ`]/g, '');
+  const isBedspace =
+    /койко[\s-]*мест|подселен|шеринг|ijaraga\s+joy|joylarimiz\s+bor|joy\s+bor|sheriklik|yotoq\s+joy|ижарага\s+жой|жойларимиз\s+бор/.test(low);
+  let audience = null;
+  if (/talaba\s+qizlar|qizlar\s+uchun|талаба\s+қизлар|қизлар\s+учун|для\s+студенток|для\s+девушек/.test(low)) {
+    audience = 'для студенток';
+  } else if (/talabalar\s+uchun|талабалар\s+учун|для\s+студентов/.test(low)) {
+    audience = 'для студентов';
+  } else if (/oilaga|оилага|для\s+семьи|семье/.test(low)) {
+    audience = 'для семьи';
+  }
+  return { isBedspace, audience };
+}
+
+/**
+ * Находит вилку цен в тексте (например: "750ming, 850ming, 1 million").
+ */
+export function extractPriceRangeFromText(text) {
+  const src = String(text || '').replace(/['‘’ʻʼ`]/g, '');
+  const re = /(\d+(?:[.,]\d+)?)\s*(ming|минг|тыс\.?|mln|млн|million|миллион(?:ов)?)/gi;
+  const values = [];
+  for (const m of src.matchAll(re)) {
+    const num = Number(m[1].replace(',', '.'));
+    if (!Number.isFinite(num) || num <= 0) continue;
+    const unit = m[2].toLowerCase();
+    const mult = /^(mln|млн|mill|милл)/i.test(unit) ? 1_000_000 : 1_000;
+    const val = num * mult;
+    if (val >= 50_000 && val <= 5_000_000_000) values.push(val);
+  }
+  const unique = [...new Set(values)].sort((a, b) => a - b);
+  if (unique.length < 2) return null;
+  const min = unique[0];
+  const max = unique[unique.length - 1];
+  if (max <= min) return null;
+  const usdMin = Math.round(min / EXCHANGE_RATE);
+  const usdMax = Math.round(max / EXCHANGE_RATE);
+  return {
+    min,
+    max,
+    label: `от ${formatUzsShort(min)} до ${formatUzsShort(max)} сум`,
+    usdLabel: usdMin && usdMax ? `≈ $${spaced(usdMin)}–${spaced(usdMax)}` : null,
+  };
+}
+
+/**
+ * Вытягивает ориентир / махаллю / вуз из текста (Mo'ljal, ориентир, mahalla, вузы).
+ */
+export function extractLandmarkHint(text) {
+  const src = String(text || '');
+  const moljal = src.match(/(?:mo['’`ʻ]?ljal|мўлжал|ориентир)\s*[:\-–]?\s*([^\n.;!?]{3,65})/i);
+  if (moljal) {
+    return moljal[1].replace(/\s+/g, ' ').replace(/[,:\-]+$/, '').trim();
+  }
+  const mahalla = src.match(/(?:mahalla|махалля|маҳалла)\s+([А-ЯЁA-Zа-яёa-z0-9'’`ʻ\s-]{3,40})/i);
+  if (mahalla) {
+    return `махалля ${mahalla[1].replace(/\s+/g, ' ').trim()}`;
+  }
+  const uni = src.match(/\b(ТашМИ|ToshMI|ТАТУ|TATU|ТУИТ|TUIT|WIUT|Вестминстер|INHA|Инха|СамПИ|Sampi|УзМУ|NUUz|ТГТУ|TDTU|ТДИУ|TDIU|Нархоз|ТГЮУ|Низами|Nizomiy|MDIS)\b/i);
+  if (uni) return `рядом ${uni[1]}`;
+  return null;
+}
+
+const UZ_PHRASE_MAP = [
+  [/talaba\s+qizlar\s+uchun|талаба\s+қизлар\s+учун/gi, 'для студенток'],
+  [/talabalar\s+uchun|талабалар\s+учун/gi, 'для студентов'],
+  [/oilaga|оилага/gi, 'для семьи'],
+  [/ijaraga\s+beriladi|ижарага\s+берилади/gi, 'сдаётся в аренду'],
+  [/ijaraga\s+joy|ижарага\s+жой/gi, 'место в аренду'],
+  [/joylarimiz\s+bor|жойларимиз\s+бор/gi, 'есть свободные места'],
+  [/joy\s+bor|жой\s+бор/gi, 'есть места'],
+  [/so['’`ʻ]?mlik\s+variantlar\s+bor|variantlar\s+bor|вариантлар\s+бор/gi, 'есть варианты по цене'],
+  [/hamma\s+sharoitlar\s+bor|barcha\s+sharoitlar\s+bor|ҳамма\s+шароитлар\s+бор/gi, 'все удобства есть'],
+  [/sharoitlari\s+bor|sharoiti\s+yaxshi|шароити\s+яхши/gi, 'хорошие условия'],
+  [/hamma\s+jihozlari\s+bilan|jihozlangan|жиҳозланган/gi, 'с мебелью и техникой'],
+  [/yangi\s+ta['’`ʻ]?mir|yangi\s+remont|янги\s+таъмир/gi, 'свежий ремонт'],
+  [/evro\s*remont|yevro\s*remont/gi, 'евроремонт'],
+  [/kelishamiz|келишамиз/gi, 'торг уместен'],
+  [/zudlik\s+bilan|shoshilinch|шошилинч/gi, 'срочно'],
+  [/metroga\s+yaqin|metro\s+yonida|метрога\s+яқин/gi, 'рядом с метро'],
+  [/mo['’`ʻ]?ljal|мўлжал/gi, 'ориентир'],
+  [/mahalla(?:si|da)?|маҳалла(?:си|да)?/gi, 'махалля'],
+  [/sotiladi|сотилади/gi, 'продаётся'],
+  [/(\d+)\s*xonali|(\d+)\s*хонали/gi, '$1-комн.'],
+  [/kvartira/gi, 'квартира'],
+  [/qavat|қават/gi, 'этаж'],
+  [/(\d+(?:[.,]\d+)?)\s*(?:ming|минг)\b/gi, '$1 тыс.'],
+  [/(\d+(?:[.,]\d+)?)\s*(?:million|mln|миллион)\b/gi, '$1 млн'],
+  [/so['’`ʻ]?m|сўм/gi, 'сум'],
+];
+
+/**
+ * Безопасный словарный перевод частых узбекских риелторских фраз на русский (без внешних API).
+ */
+export function translateUzDescription(text) {
+  let out = String(text || '');
+  if (!out) return '';
+  for (const [re, rep] of UZ_PHRASE_MAP) {
+    out = out.replace(re, rep);
+  }
+  return out.replace(/\s{2,}/g, ' ').trim();
+}
+
 function toUsdApprox(value, currency) {
   if (!value) return null;
   return currency === 'UZS' ? value / EXCHANGE_RATE : currency === 'USD' ? value : null;
@@ -380,6 +498,7 @@ export function cleanDescription(listing) {
     .replace(/(?:звоните|звонить|позвоните|тел(?:ефон)?\.?|по\s+телефону|whatsapp|telegram|tel)(?:\s+(?:по\s+телефону|по\s+номеру))?\s*[:\-–]?\s*(?=[.,;!]|$)/gi, ' ')
     .replace(/\s+([.,;!])/g, '$1')
     .replace(/([.,;!])(?:\s*[.,;!])+/g, '$1')
+    .replace(/^[,;:\-–.\s]+/, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
   if (/\bcookies?\b|улучшить производительность сайта|статистических показателей использования сайта/i.test(text)) {
@@ -411,6 +530,7 @@ export function formatPhone(phone) {
 }
 
 export function buildPostCaption(listing) {
+  const combinedText = `${listing.title || ''}\n${listing.raw_text || ''}`;
   const fromText = parseFloors(listing.title, listing.raw_text);
   const fromParams = parseParams(listing.params_text);
   const floor = fromParams.floor ?? fromText.floor;
@@ -422,33 +542,52 @@ export function buildPostCaption(listing) {
     ? `${Number.isInteger(areaNum) ? areaNum : String(areaNum).replace('.', ',')} м²`
     : null;
 
+  const rentInfo = listing.deal_type === 'rent' ? detectRentFormat(combinedText) : { isBedspace: false, audience: null };
+  const priceRange = extractPriceRangeFromText(combinedText);
+  const landmarkHint = extractLandmarkHint(combinedText);
+
   // 1. Заголовок и цена
   const dealLabel = listing.deal_type === 'sale' ? '🏷️ Продажа' : listing.deal_type === 'rent' ? '🔑 Аренда' : '🏠 Объявление';
-  const typeLabel = listing.property_type === 'house' ? 'Дом' : listing.property_type === 'commercial' ? 'Коммерция' : null;
+  const typeLabel = rentInfo.isBedspace
+    ? `Койко-место${rentInfo.audience ? ` (${rentInfo.audience})` : ''}`
+    : listing.property_type === 'house'
+      ? 'Дом'
+      : listing.property_type === 'commercial'
+        ? 'Коммерция'
+        : null;
   const headerParts = [dealLabel, typeLabel, rooms ? `${rooms}-комн` : null, areaStr].filter(Boolean);
 
-  let priceText = formatPrice(listing);
-  const extrasPrice = [];
-  if (listing.price_currency === 'UZS') {
-    const usd = toUsdApprox(listing.price_value, 'UZS');
-    if (usd) extrasPrice.push(`≈ $${spaced(usd)}`);
-  } else if (listing.price_currency === 'USD' && listing.price_value) {
-    priceText = `$${spaced(Number(listing.price_value))}`;
-  }
-  const perSqmRaw =
-    listing.price_per_sqm ||
-    (listing.deal_type === 'sale' && listing.price_value && areaNum ? Number(listing.price_value) / areaNum : null);
-  if (listing.deal_type === 'sale' && perSqmRaw && listing.price_currency) {
-    const perSqmUsd = toUsdApprox(Number(perSqmRaw), listing.price_currency);
-    if (perSqmUsd && Number.isFinite(perSqmUsd)) extrasPrice.push(`$${spaced(perSqmUsd)}/м²`);
-  }
+  let priceLine;
   const published = formatPublished(listing.published_at);
-  const priceLine =
-    `💰 ${priceText}` +
-    (extrasPrice.length ? ` (${extrasPrice.join(' · ')})` : '') +
-    (published ? ` · ${published}` : '');
+  if (priceRange) {
+    priceLine =
+      `💰 ${priceRange.label}` +
+      (priceRange.usdLabel ? ` (${priceRange.usdLabel})` : '') +
+      (published ? ` · ${published}` : '');
+  } else {
+    let priceText = formatPrice(listing);
+    const extrasPrice = [];
+    if (listing.price_currency === 'UZS') {
+      const usd = toUsdApprox(listing.price_value, 'UZS');
+      if (usd) extrasPrice.push(`≈ $${spaced(usd)}`);
+      if (listing.price_value) priceText = `${formatUzsShort(Number(listing.price_value))} сум`;
+    } else if (listing.price_currency === 'USD' && listing.price_value) {
+      priceText = `$${spaced(Number(listing.price_value))}`;
+    }
+    const perSqmRaw =
+      listing.price_per_sqm ||
+      (listing.deal_type === 'sale' && listing.price_value && areaNum ? Number(listing.price_value) / areaNum : null);
+    if (listing.deal_type === 'sale' && perSqmRaw && listing.price_currency) {
+      const perSqmUsd = toUsdApprox(Number(perSqmRaw), listing.price_currency);
+      if (perSqmUsd && Number.isFinite(perSqmUsd)) extrasPrice.push(`$${spaced(perSqmUsd)}/м²`);
+    }
+    priceLine =
+      `💰 ${priceText}` +
+      (extrasPrice.length ? ` (${extrasPrice.join(' · ')})` : '') +
+      (published ? ` · ${published}` : '');
+  }
 
-  const lines = [headerParts.join(' · '), priceLine, ''];
+  const lines = [headerParts.join(' · '), priceLine];
 
   // 2. Компактная строка параметров квартиры (только заполненные поля)
   const floorPart =
@@ -465,6 +604,7 @@ export function buildPostCaption(listing) {
   const specParts = [
     floorPart,
     subAreas.length ? subAreas.join(', ') : null,
+    !rentInfo.isBedspace && rentInfo.audience ? rentInfo.audience : null,
     ...extractCompactSpecs(listing),
   ].filter(Boolean);
   if (specParts.length) lines.push(`🏠 ${specParts.join(' · ')}`);
@@ -474,7 +614,10 @@ export function buildPostCaption(listing) {
   const metro = precise && precise.precision !== 'district' ? findNearestMetro(precise.lat, precise.lng) : null;
   const locParts = [listing.district || null];
   if (precise?.precision === 'landmark' && precise.matchedLabel) locParts.push(precise.matchedLabel);
-  if (metro && (!precise?.matchedLabel || !precise.matchedLabel.includes(metro.name))) {
+  if (landmarkHint && !locParts.some((p) => p && landmarkHint.toLowerCase().includes(p.toLowerCase()))) {
+    locParts.push(landmarkHint);
+  }
+  if (metro && !locParts.some((p) => p && p.includes(metro.name))) {
     locParts.push(`м. ${metro.name} (${metro.distanceMeters} м)`);
   }
   const locLine = locParts.filter(Boolean).join(' · ');
@@ -482,14 +625,19 @@ export function buildPostCaption(listing) {
 
   const tags = [
     listing.deal_type === 'sale' ? '#продажа' : listing.deal_type === 'rent' ? '#аренда' : null,
-    listing.property_type === 'house' ? '#дом' : listing.property_type === 'commercial' ? '#коммерция' : '#квартира',
+    rentInfo.isBedspace
+      ? '#подселение'
+      : listing.property_type === 'house'
+        ? '#дом'
+        : listing.property_type === 'commercial'
+          ? '#коммерция'
+          : '#квартира',
     rooms ? toHashtag(`${rooms}комн`) : null,
     listing.district ? toHashtag(listing.district) : null,
   ]
     .filter(Boolean)
     .join(' ');
   if (tags) lines.push(tags);
-  lines.push('');
 
   // 4. Контакт и ссылка
   const tail = [];
@@ -502,10 +650,12 @@ export function buildPostCaption(listing) {
   if (listing.phone) tail.push(`📞 ${formatPhone(listing.phone)}`);
   if (listing.url) tail.push(`🔗 ${listing.url}`);
 
-  // 5. Описание занимает остаток лимита (1024), не обрезаясь посреди слова
+  // 5. Описание (перевод частых UZ-фраз + обрезка по границе слова/предложения)
   const fixedLength = [...lines, ...tail].join('\n').length + 6;
-  const description = fitDescription(cleanDescription(listing), CAPTION_LIMIT - fixedLength);
-  if (description) lines.push(`📝 ${description}`, '');
+  const translatedDesc = translateUzDescription(cleanDescription(listing));
+  const description = fitDescription(translatedDesc, CAPTION_LIMIT - fixedLength);
+  if (description) lines.push('', `📝 ${description}`);
+  lines.push('');
 
   return [...lines, ...tail].join('\n');
 }
