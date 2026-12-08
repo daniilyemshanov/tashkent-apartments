@@ -272,18 +272,24 @@ async function sendListingPost(targetChatId, listing, extraOpts, buttons) {
   // альбому кнопки Telegram прикрепить не даёт, зато даёт к
   // сообщению-локации. Нет района/карта не отправилась — обычное
   // текстовое сообщение с теми же кнопками.
-  const markup = { inline_keyboard: buttons };
   let control = null;
-  const resolved = resolvePreciseCoords(listing);
+  const resolved = listing.resolved_coords || resolvePreciseCoords(listing);
   const fallbackCoords = !resolved ? getDistrictCoords(listing.district) : null;
   const coords = resolved ? [resolved.lat, resolved.lng] : fallbackCoords;
+  const venueButtons = coords
+    ? [
+        ...buttons,
+        [{ text: '🗺 Яндекс.Карты', url: `https://yandex.uz/maps/?pt=${coords[1]},${coords[0]}&z=16&l=map` }],
+      ]
+    : buttons;
+  const markup = { inline_keyboard: venueButtons };
   if (coords) {
     const districtLabel = listing.district || 'Ташкент';
     let venueTitle = `📍 ${districtLabel}`;
     let venueAddress = 'примерно, на месте уточним';
     if (resolved?.precision === 'exact') {
       venueAddress = listing.address || (listing.geo_coords ? coordsCaption(listing.geo_coords) : 'точная точка из объявления');
-    } else if (resolved?.precision === 'landmark' && resolved.matchedLabel) {
+    } else if ((resolved?.precision === 'landmark' || resolved?.precision === 'yandex') && resolved.matchedLabel) {
       venueTitle = `📍 ${districtLabel} · ${resolved.matchedLabel}`;
       venueAddress = `ориентир: ${resolved.matchedLabel} (примерно)`;
     }

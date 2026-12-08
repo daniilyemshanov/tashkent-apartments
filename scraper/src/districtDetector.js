@@ -769,3 +769,129 @@ export function resolvePreciseCoords(listing = {}) {
   }
   return null;
 }
+
+const yandexGeocodeCache = new Map();
+
+export function clearYandexGeocodeCache() {
+  yandexGeocodeCache.clear();
+}
+
+/**
+ * Геокодер Яндекс.Карт (fallback, когда нет точных координат и не сработал локальный словарь).
+ * Проверяет, что найденная точка попадает в реальные OSM-полигоны 12 районов Ташкента.
+ *
+ * @param {string} query адрес, улица, ЖК или ориентир
+ * @param {{ apiKey?: string, fetchImpl?: typeof fetch }} [options]
+ * @returns {Promise<{ lat: number, lng: number, district: string|null, matchedLabel: string } | null>}
+ */
+export async function geocodeWithYandex(query, { apiKey = process.env.YANDEX_GEOCODER_API_KEY, fetchImpl = fetch } = {}) {
+  const cleanQuery = String(query || '').replace(/\s+/g, ' ').trim();
+  if (!apiKey || cleanQuery.length < 3) return null;
+
+  const cacheKey = normalizeUzGeoText(cleanQuery);
+  if (!cacheKey) return null;
+  if (yandexGeocodeCache.has(cacheKey)) {
+    return yandexGeocodeCache.get(cacheKey);
+  }
+
+  try {
+    const url =
+      `https://geocode-maps.yandex.ru/1.x/?apikey=${encodeURIComponent(apiKey)}` +
+      `&geocode=${encodeURIComponent(`Ташкент, ${cleanQuery}`)}&format=json&results=1&lang=ru_RU`;
+    const res = await fetchImpl(url, { signal: AbortSignal.timeout(4500) });
+    if (!res?.ok) {
+      yandexGeocodeCache.set(cacheKey, null);
+      return null;
+    }
+
+    const data = await res.json();
+    const geoObject = data?.response?.GeoObjectCollection?.featureMember?.[0]?.GeoObject;
+    const posStr = geoObject?.Point?.pos;
+    if (!posStr) {
+      yandexGeocodeCache.set(cacheKey, null);
+      return null;
+    }
+
+    // Яндекс отдаёт Point.pos в формате "lng lat"
+    const [rawLng, rawLat] = String(posStr).trim().split(/\s+/);
+    const lat = Number(rawLat);
+    const lng = Number(rawLng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      yandexGeocodeCache.set(cacheKey, null);
+      return null;
+    }
+
+    // Проверяем, что точка реально внутри одного из 12 полигонов города Ташкента, а не в области
+    const polyDistrict = pointInTashkentPolygons(lat, lng);
+    if (!polyDistrict) {
+      yandexGeocodeCache.set(cacheKey, null);
+      return null;
+    }
+
+    const components = geoObject?.metaDataProperty?.GeocoderMetaData?.Address?.Components || [];
+    let componentDistrict = null;
+    for (const comp of components) {
+      if (comp?.kind === 'district' || comp?.kind === 'area') {
+        componentDistrict = normalizeDistrict(comp.name);
+        if (componentDistrict) break;
+      }
+    }
+
+    const district = componentDistrict || detectByCoords(lat, lng) || polyDistrict;
+    const matchedLabel = String(geoObject?.name || cleanQuery).trim();
+    const result = { lat, lng, district, matchedLabel };
+    yandexGeocodeCache.set(cacheKey, result);
+    return result;
+  } catch (err) {
+    console.warn(`[geocodeWithYandex] ошибка для "${cleanQuery}": ${err.message}`);
+    yandexGeocodeCache.set(cacheKey, null);
+    return null;
+  }
+}
+
+/**
+ * Достаёт из объявления короткий запрос (адрес, ЖК, улицу, ориентир, махаллю) для Яндекс Геокодера.
+ */
+export function extractGeocodeQuery(listing = {}) {
+  if (listing.address && String(listing.address).trim().length >= 4) {
+    return String(listing.address).trim().slice(0, 80);
+  }
+  const text = `${listing.title || ''}\n${stripProximityPhrases(listing.description || listing.raw_text || '')}`;
+  const zhk = text.match(/(?:ЖК|JK)\s+[«"']?([A-Za-zА-Яа-яёЁ0-9\s'-]{3,35})/i);
+  if (zhk) return `ЖК ${zhk[1].trim()}`;
+
+  const street = text.match(/(?:ул\.?|улица|проспект|пр-т|кўчаси|kochasi|махалля|mahalla|ориентир|mo['’`ʻ]?ljal)\s*[:\-–]?\s*([A-Za-zА-Яа-яёЁ0-9\s'-]{3,45})/i);
+  if (street) return street[1].trim();
+
+  return null;
+}
+
+/**
+ * Асинхронный резолвер координат с полным приоритетом:
+ *   1. Точные координаты с площадки ('exact')
+ *   2. Локальный словарь ориентиров/метро/ЖК ('landmark')
+ *   3. Яндекс Геокодер ('yandex')
+ *   4. Центроид района ('district')
+ */
+export async function resolvePreciseCoordsAsync(listing = {}, geocodeOptions = {}) {
+  const sync = resolvePreciseCoords(listing);
+  if (sync && (sync.precision === 'exact' || sync.precision === 'landmark')) {
+    return sync;
+  }
+
+  const query = extractGeocodeQuery(listing);
+  if (query) {
+    const yandex = await geocodeWithYandex(query, geocodeOptions);
+    if (yandex) {
+      return {
+        lat: yandex.lat,
+        lng: yandex.lng,
+        precision: 'yandex',
+        matchedLabel: yandex.matchedLabel,
+        district: yandex.district,
+      };
+    }
+  }
+
+  return sync;
+}

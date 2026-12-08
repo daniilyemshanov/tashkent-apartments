@@ -1,7 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { detectDistrict, detectByCoords, detectTashkentRegion, pointInPolygon, findNearestMetro, resolvePreciseCoords, normalizeUzGeoText } from './districtDetector.js';
+import {
+  detectDistrict,
+  detectByCoords,
+  detectTashkentRegion,
+  pointInPolygon,
+  findNearestMetro,
+  resolvePreciseCoords,
+  resolvePreciseCoordsAsync,
+  geocodeWithYandex,
+  clearYandexGeocodeCache,
+  normalizeUzGeoText,
+} from './districtDetector.js';
 import { DISTRICTS, normalizeDistrict } from './districts.js';
 
 test('detectDistrict resolves all 12 Tashkent districts by metro stations (RU + UZ)', () => {
@@ -217,4 +228,75 @@ test('detectTashkentRegion flags region towns (Nurafshon, Chirchiq, Yangiyul) an
     lng: 69.23,
   });
   assert.deepEqual(insideCity, { isRegionOnly: false, regionLabel: null });
+});
+
+test('geocodeWithYandex parses "lng lat", validates Tashkent polygons, and caches queries', async () => {
+  clearYandexGeocodeCache();
+
+  // Без ключа безопасно возвращает null
+  assert.equal(await geocodeWithYandex('ЖК Неизвестный', { apiKey: '' }), null);
+
+  let calls = 0;
+  const mockFetch = async () => {
+    calls++;
+    return {
+      ok: true,
+      json: async () => ({
+        response: {
+          GeoObjectCollection: {
+            featureMember: [
+              {
+                GeoObject: {
+                  name: 'ЖК Золотой Ключ',
+                  Point: { pos: '69.2855 41.3655' }, // "lng lat" в Юнусабадском районе
+                  metaDataProperty: {
+                    GeocoderMetaData: {
+                      Address: {
+                        Components: [{ kind: 'district', name: 'Юнусабадский район' }],
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      }),
+    };
+  };
+
+  const first = await geocodeWithYandex('ЖК Золотой Ключ', { apiKey: 'test-key', fetchImpl: mockFetch });
+  assert.deepEqual(first, {
+    lat: 41.3655,
+    lng: 69.2855,
+    district: 'Юнусабадский',
+    matchedLabel: 'ЖК Золотой Ключ',
+  });
+
+  // Повторный вызов берётся из кэша
+  const second = await geocodeWithYandex('ЖК Золотой Ключ', { apiKey: 'test-key', fetchImpl: mockFetch });
+  assert.deepEqual(second, first);
+  assert.equal(calls, 1);
+
+  // Точка за пределами 12 полигонов Ташкента (например, Чирчик/область) отклоняется
+  const outsideFetch = async () => ({
+    ok: true,
+    json: async () => ({
+      response: {
+        GeoObjectCollection: {
+          featureMember: [{ GeoObject: { name: 'Чирчик', Point: { pos: '69.58 41.47' } } }],
+        },
+      },
+    }),
+  });
+  assert.equal(await geocodeWithYandex('улица Ленина, Чирчик', { apiKey: 'test-key', fetchImpl: outsideFetch }), null);
+
+  // resolvePreciseCoordsAsync использует Яндекс как 3-й уровень приоритета
+  const asyncRes = await resolvePreciseCoordsAsync(
+    { title: 'Продаётся квартира в ЖК Золотой Ключ' },
+    { apiKey: 'test-key', fetchImpl: mockFetch }
+  );
+  assert.equal(asyncRes.precision, 'yandex');
+  assert.equal(asyncRes.district, 'Юнусабадский');
+  assert.equal(asyncRes.matchedLabel, 'ЖК Золотой Ключ');
 });

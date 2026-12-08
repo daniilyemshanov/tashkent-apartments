@@ -23,7 +23,7 @@ import {
 } from './db.js';
 import { classifyOlxUncheckedWithFreeAi } from './freeAiClassify.js';
 import { normalizeDistrict } from './districts.js';
-import { detectDistrict, detectTashkentRegion } from './districtDetector.js';
+import { detectDistrict, detectTashkentRegion, resolvePreciseCoordsAsync } from './districtDetector.js';
 import { parsePublishedAt } from './publicationDate.js';
 import { parsePrice, toUsd } from './priceParser.js';
 import { cleanAgentBacklog } from './cleanAgentMessages.js';
@@ -651,7 +651,7 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
       console.log(`⏭️ [${sourceName}] пропуск объекта из Ташкентской области: ${item.title}`);
       continue;
     }
-    const district = regionInfo.isRegionOnly
+    let district = regionInfo.isRegionOnly
       ? null
       : normalizeDistrict(rawText) ||
         normalizeDistrict(item.raw_district) ||
@@ -664,6 +664,20 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
           lng: item.geo_coords?.lng ?? null,
         }) ||
         normalizeDistrict(classification.district);
+
+    // Если точных координат и локального ориентира нет, пробуем Яндекс Геокодер (до saveListing и Telegram)
+    const resolvedCoords = regionInfo.isRegionOnly
+      ? null
+      : await resolvePreciseCoordsAsync({
+          title: item.title,
+          address: item.address || '',
+          district,
+          raw_text: details?.description || rawText,
+          geo_coords: item.geo_coords || null,
+        });
+    if (!district && resolvedCoords?.district) {
+      district = normalizeDistrict(resolvedCoords.district);
+    }
 
     // Числовая цена + валюта — нужны, чтобы бот мог фильтровать по
     // диапазону цены (price остаётся текстом для отображения как есть).
@@ -937,7 +951,7 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
       // нужное: квартиры с известным районом уходят в свою тему, без
       // района — в "General" СВОЕЙ группы (но по-прежнему только
       // квартиры), а дома/коммерция — только в свои отдельные группы.
-      const sentTo = await notifyToTopicGroup(listing);
+      const sentTo = await notifyToTopicGroup({ ...listing, resolved_coords: resolvedCoords });
       await markNotified(listing.id, sentTo);
       console.log(`[${sourceLabel}] уведомление отправлено (${label.kind}): ${listing.title}`);
     } catch (err) {
