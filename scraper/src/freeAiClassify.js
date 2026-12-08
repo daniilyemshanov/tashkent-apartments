@@ -103,10 +103,28 @@ export async function classifyOlxUncheckedWithFreeAi(
   const userText = `Продавец: ${sellerName || 'не указан'}\n\n${String(rawText || '').slice(0, 1500)}`;
 
   const providers = [];
+  if (process.env.GEMINI_API_KEY) {
+    providers.push({
+      name: 'gemini',
+      models: [...new Set([process.env.GEMINI_MODEL || 'gemini-2.5-flash', 'gemini-2.5-flash-lite'])],
+      call: async (model) => {
+        const data = await postJson(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`,
+          {},
+          {
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: 'user', parts: [{ text: userText }] }],
+            generationConfig: { temperature: 0, maxOutputTokens: 160, responseMimeType: 'application/json' },
+          }
+        );
+        return parseClassificationResponse(data?.candidates?.[0]?.content?.parts?.[0]?.text);
+      },
+    });
+  }
   if (process.env.GROQ_API_KEY) {
     providers.push({
       name: 'groq',
-      models: [...new Set([process.env.GROQ_MODEL || 'openai/gpt-oss-20b', 'openai/gpt-oss-120b'])],
+      models: [...new Set([process.env.GROQ_MODEL || 'llama-3.1-8b-instant', 'openai/gpt-oss-20b'])],
       call: async (model) => {
         const data = await postJson(
           'https://api.groq.com/openai/v1/chat/completions',
@@ -115,7 +133,7 @@ export async function classifyOlxUncheckedWithFreeAi(
             model,
             temperature: 0,
             max_tokens: 512,
-            reasoning_effort: 'low',
+            ...(/gpt-oss/i.test(model) ? { reasoning_effort: 'low' } : {}),
             messages: [
               { role: 'system', content: systemPrompt },
               { role: 'user', content: userText },
@@ -129,24 +147,6 @@ export async function classifyOlxUncheckedWithFreeAi(
           console.warn(`[free-ai] groq (${model}) invalid/empty content (finish=${choice?.finish_reason || '?'}): ${String(content || '').slice(0, 120)}`);
         }
         return parsed;
-      },
-    });
-  }
-  if (process.env.GEMINI_API_KEY) {
-    providers.push({
-      name: 'gemini',
-      models: [...new Set([process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite', 'gemini-3.6-flash'])],
-      call: async (model) => {
-        const data = await postJson(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`,
-          {},
-          {
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-            contents: [{ role: 'user', parts: [{ text: userText }] }],
-            generationConfig: { temperature: 0, maxOutputTokens: 160, responseMimeType: 'application/json' },
-          }
-        );
-        return parseClassificationResponse(data?.candidates?.[0]?.content?.parts?.[0]?.text);
       },
     });
   }
