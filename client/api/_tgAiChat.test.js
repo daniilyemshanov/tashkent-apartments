@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 process.env.SUPABASE_URL ||= 'https://example.supabase.co';
 process.env.SUPABASE_SERVICE_KEY ||= 'test-service-key';
 
-const { formatAnswer } = await import('./_tgAiChat.js');
+const { formatAnswer, handleTgAiChat, loadContinuation, formatLocalSearchResponse, parseAgentFlagCommand } = await import('./_tgAiChat.js');
+const { splitExactAndFallback, searchListings, searchListingsTwoTier, detectHiddenAgentSignal } = await import('./_chatSearch.js');
+const { mapSearchUrl } = await import('./_mapLinks.js');
 
 test('formatAnswer renders clean Telegram HTML cards and escapes special chars', () => {
   const replyRaw =
@@ -80,4 +82,333 @@ test('formatAnswer trims strictly at card boundary when exceeding 4096 chars', (
   assert.ok(html.includes('https://olx.uz/olx_4'));
   assert.ok(!html.includes('<b>5. 3-комн'));
   assert.ok(html.endsWith('<i>Продолжайте, отвечая (Reply) на это сообщение. Начать заново: /ai новый</i>'));
+});
+
+test('regression: Мирзо-Улугбекский · ЖК Феруза -> Аренда до 700; -> Reply да 700$', async () => {
+  const savedStates = new Map();
+  let nextMsgId = 100;
+  const sentMessages = [];
+  const editedMessages = [];
+
+  const deps = {
+    loadChat: async (chatId, userId) => savedStates.get(`${chatId}:${userId}`) || null,
+    saveChat: async (chatId, userId, state) => {
+      savedStates.set(`${chatId}:${userId}`, state);
+    },
+    sendMessage: async (chatId, text, extra) => {
+      const id = nextMsgId++;
+      sentMessages.push({ id, chatId, text, extra });
+      return { ok: true, result: { message_id: id } };
+    },
+    editMessageText: async (chatId, messageId, text) => {
+      editedMessages.push({ chatId, messageId, text });
+      return { ok: true, result: { message_id: messageId } };
+    },
+    runListingChat: async () => ({ ok: false, error: 'ai_unavailable' }),
+    searchListingsTwoTier: async (filters) => {
+      if (!filters.deal) return { exact: [], fallback: [], hasLandmarkFilter: true };
+      return {
+        exact: [
+          {
+            id: 'olx_feruza_1',
+            title: 'ЖК Феруза 2-комн 65 м²',
+            rooms: 2,
+            area: 65,
+            usd: 650,
+            usd_m2: null,
+            deal_type: 'rent',
+            district: 'Мирзо-Улугбекский',
+            url: 'https://olx.uz/feruza-1',
+            posted: '2026-12-09',
+          },
+        ],
+        fallback: [],
+        hasLandmarkFilter: true,
+      };
+    },
+  };
+
+  // Шаг 1: /ai Мирзо-Улугбекский · ЖК Феруза (без сделки) -> кнопки Аренда/Покупка
+  const step1 = await handleTgAiChat(
+    { chat: { id: -1001, type: 'supergroup' }, from: { id: 42 }, message_id: 10, text: '/ai Мирзо-Улугбекский · ЖК Феруза' },
+    'Мирзо-Улугбекский · ЖК Феруза',
+    null,
+    deps
+  );
+  assert.ok(step1.ok);
+  assert.ok(step1.html.includes('Аренда'));
+  assert.ok(step1.botMsgId);
+
+  // Шаг 2: Юзер пишет "Аренда до 700;" без Reply — сессия должна подхватиться по 15-мин TTL, поиск выполняется сразу с пометкой про $
+  const cont2 = await loadContinuation(
+    { chat: { id: -1001, type: 'supergroup' }, from: { id: 42 }, message_id: 11, text: 'Аренда до 700;' },
+    deps.loadChat
+  );
+  assert.ok(cont2, 'short refinement should continue active /ai session');
+  const step2 = await handleTgAiChat(
+    { chat: { id: -1001, type: 'supergroup' }, from: { id: 42 }, message_id: 11, text: 'Аренда до 700;' },
+    'Аренда до 700;',
+    cont2,
+    deps
+  );
+  assert.ok(step2.ok);
+  assert.ok(step2.html.includes('Точно по «Феруза» (1)'));
+  assert.ok(step2.html.includes('$650/мес'));
+  assert.ok(step2.html.includes('Валюту не указали — ищу в $'));
+
+  // Шаг 3: Юзер делает Reply "да 700$" на сообщение бота -> сессия продолжается
+  const cont3 = await loadContinuation(
+    {
+      chat: { id: -1001, type: 'supergroup' },
+      from: { id: 42 },
+      message_id: 12,
+      text: 'да 700$',
+      reply_to_message: { message_id: step2.botMsgId, from: { is_bot: true } },
+    },
+    deps.loadChat
+  );
+  assert.ok(cont3, 'Reply to any bot message in session must continue /ai');
+});
+
+test('splitExactAndFallback separates exact landmark matches from district fallback', () => {
+  const rows = [
+    { id: '1', title: 'ЖК Феруза 2-комн', district: 'Мирзо-Улугбекский', text: 'Массив Феруза, рядом метро' },
+    { id: '2', title: 'ЖК Богишамол / Сампи', district: 'Мирзо-Улугбекский', text: 'Ориентир Сампи' },
+    { id: '3', title: 'ул. Морозова / Инха', district: 'Мирзо-Улугбекский', text: 'Университет Инха' },
+  ];
+  const split = splitExactAndFallback(rows, 'ЖК Феруза', 5);
+  assert.deepEqual(split.exact.map((r) => r.id), ['1']);
+  assert.deepEqual(split.fallback.map((r) => r.id), ['2', '3']);
+
+  const html = formatLocalSearchResponse(split, {
+    filters: { landmark: 'Феруза', district: ['Мирзо-Улугбекский'], deal: 'rent' },
+    assumedUsd: false,
+  });
+  assert.ok(html.includes('🎯 <b>Точно по «Феруза» (1):</b>'));
+  assert.ok(html.includes('📍 <b>Ещё в Мирзо-Улугбекский (2):</b>'));
+});
+
+test('rent cards omit $/m2 and use yandex.uz/maps instead of google.com/maps', () => {
+  const mapUrl = mapSearchUrl('ЖК Феруза, Мирзо-Улугбекский, Ташкент');
+  assert.ok(mapUrl.startsWith('https://yandex.uz/maps/'));
+  assert.ok(!mapUrl.includes('google.com/maps'));
+
+  const html = formatLocalSearchResponse(
+    {
+      exact: [
+        {
+          id: 'olx_rent_1',
+          title: 'ЖК Феруза',
+          rooms: 2,
+          area: 60,
+          usd: 600,
+          usd_m2: 10,
+          deal_type: 'rent',
+          district: 'Мирзо-Улугбекский',
+          url: 'https://olx.uz/rent1',
+          posted: '2026-12-09',
+        },
+      ],
+      fallback: [],
+      hasLandmarkFilter: true,
+    },
+    { filters: { landmark: 'Феруза', deal: 'rent' }, assumedUsd: false }
+  );
+  assert.ok(html.includes('$600/мес'));
+  assert.ok(!html.includes('/м²'));
+  assert.ok(html.includes('https://yandex.uz/maps/'));
+  assert.ok(!html.includes('google.com/maps'));
+});
+
+test('searchListings excludes is_archived, flagged_agent, is_duplicate, and agent', async () => {
+  const neqCalls = [];
+  const fakeQuery = {
+    select() { return this; },
+    neq(col, val) { neqCalls.push([col, val]); return this; },
+    eq() { return this; },
+    in() { return this; },
+    gte() { return this; },
+    lte() { return this; },
+    or() { return this; },
+    not() { return this; },
+    order() { return this; },
+    limit: async () => ({ data: [], error: null }),
+  };
+  const fakeSupabase = {
+    from: () => fakeQuery,
+  };
+  await searchListings({ deal: 'rent' }, { supabase: fakeSupabase, getUsdRate: async () => ({ rate: 12700 }) });
+  assert.ok(neqCalls.some(([c, v]) => c === 'is_archived' && v === true));
+  assert.ok(neqCalls.some(([c, v]) => c === 'flagged_agent' && v === true));
+  assert.ok(neqCalls.some(([c, v]) => c === 'is_duplicate' && v === true));
+  assert.ok(neqCalls.some(([c, v]) => c === 'label_kind' && v === 'agent'));
+});
+
+test('hidden agent pre-filter excludes "комиссия 50%" / "boshqa variantlar bor" and substitutes clean owner with 🛡 notice', async () => {
+  assert.ok(detectHiddenAgentSignal({ raw_text: 'Сдам срочно, комиссия 50%' }));
+  assert.ok(detectHiddenAgentSignal({ raw_text: 'Boshqa variantlar bor, qongiroq qiling' }));
+  assert.equal(detectHiddenAgentSignal({ raw_text: 'Собственник, без комиссии, ремонт хороший' }), null);
+
+  const mockRows = [
+    {
+      id: 'olx_agent_1',
+      title: '2-комн Феруза',
+      price_value: 600,
+      price_currency: 'USD',
+      deal_type: 'rent',
+      property_type: 'apartment',
+      district: 'Мирзо-Улугбекский',
+      rooms: 2,
+      area: 60,
+      raw_text: 'Срочно! Комиссия 50%, есть и другие варианты',
+      url: 'https://olx.uz/a1',
+      label_kind: 'owner',
+    },
+    {
+      id: 'olx_agent_2',
+      title: '2-комн Феруза',
+      price_value: 650,
+      price_currency: 'USD',
+      deal_type: 'rent',
+      property_type: 'apartment',
+      district: 'Мирзо-Улугбекский',
+      rooms: 2,
+      area: 65,
+      raw_text: 'Boshqa variantlar bor',
+      url: 'https://olx.uz/a2',
+      label_kind: 'owner',
+    },
+    {
+      id: 'olx_clean_1',
+      title: '2-комн Феруза от хозяина',
+      price_value: 620,
+      price_currency: 'USD',
+      deal_type: 'rent',
+      property_type: 'apartment',
+      district: 'Мирзо-Улугбекский',
+      rooms: 2,
+      area: 62,
+      raw_text: 'Своя квартира, без комиссии, мебель и техника',
+      url: 'https://olx.uz/c1',
+      label_kind: 'owner',
+    },
+  ];
+  const fakeQuery = {
+    select() { return this; },
+    neq() { return this; },
+    eq() { return this; },
+    in() { return this; },
+    gte() { return this; },
+    lte() { return this; },
+    or() { return this; },
+    not() { return this; },
+    order() { return this; },
+    limit: async () => ({ data: mockRows, error: null }),
+  };
+  const res = await searchListingsTwoTier(
+    { deal: 'rent', ownerOnly: true, landmark: 'Феруза' },
+    { supabase: { from: () => fakeQuery }, getUsdRate: async () => ({ rate: 12700 }) }
+  );
+  assert.deepEqual(res.exact.map((r) => r.id), ['olx_clean_1']);
+  assert.equal(res.filteredAgents.length, 2);
+
+  const html = formatLocalSearchResponse(res, { filters: { landmark: 'Феруза', deal: 'rent' }, assumedUsd: false });
+  assert.ok(html.includes('olx.uz/c1'));
+  assert.ok(!html.includes('olx.uz/a1'));
+  assert.ok(html.includes('🛡 Отсеял 2 похожих на риелтора'));
+});
+
+test('interactive "2-й это агент" flags #2 in DB and serves replacement from extraPool', async () => {
+  assert.equal(parseAgentFlagCommand('2-й это агент'), 2);
+  assert.equal(parseAgentFlagCommand('№3 риелтор'), 3);
+  assert.equal(parseAgentFlagCommand('убери второй, там маклер'), 2);
+  assert.equal(parseAgentFlagCommand('только без агентов'), null);
+
+  const savedStates = new Map();
+  savedStates.set('-1001:42', {
+    ts: Date.now(),
+    day: new Date(Date.now() + 5 * 3600 * 1000).toISOString().slice(0, 10),
+    count: 1,
+    botMsgIds: [500],
+    msgs: [{ role: 'user', content: 'Аренда Феруза' }, { role: 'assistant', content: 'Показал 2' }],
+    lastFilters: { deal: 'rent', landmark: 'Феруза' },
+    lastShown: [
+      { num: 1, id: 'olx_1', title: 'Кв 1', price: '$600/мес', district: 'Мирзо-Улугбекский', url: 'https://olx.uz/1' },
+      { num: 2, id: 'olx_2', title: 'Кв 2', price: '$650/мес', district: 'Мирзо-Улугбекский', url: 'https://olx.uz/2' },
+    ],
+    extraPool: [
+      { num: 3, id: 'olx_3', title: 'Кв 3 (запас)', price: '$630/мес', district: 'Мирзо-Улугбекский', url: 'https://olx.uz/3' },
+    ],
+  });
+
+  const flaggedCalls = [];
+  const res = await handleTgAiChat(
+    { chat: { id: -1001, type: 'supergroup' }, from: { id: 42, first_name: 'Tim' }, message_id: 501, text: '2-й это агент' },
+    '2-й это агент',
+    savedStates.get('-1001:42'),
+    {
+      loadChat: async (c, u) => savedStates.get(`${c}:${u}`),
+      saveChat: async (c, u, st) => savedStates.set(`${c}:${u}`, st),
+      sendMessage: async () => ({ ok: true, result: { message_id: 502 } }),
+      canFlagAgent: () => true,
+      flagAgent: async (id, by) => flaggedCalls.push({ id, by }),
+    }
+  );
+  assert.ok(res.ok);
+  assert.deepEqual(flaggedCalls, [{ id: 'olx_2', by: 'Tim' }]);
+  assert.ok(res.html.includes('🚫 Пометил вариант #2 как агента'));
+  assert.ok(res.html.includes('https://olx.uz/3'));
+  const updated = savedStates.get('-1001:42');
+  assert.ok(updated.lastShown.some((it) => it.id === 'olx_3' && it.num === 2));
+  assert.equal(updated.extraPool.length, 0);
+});
+
+test('"подробнее про 1-й" uses lastShown from session without losing context', async () => {
+  const savedStates = new Map();
+  savedStates.set('-1001:42', {
+    ts: Date.now(),
+    day: new Date(Date.now() + 5 * 3600 * 1000).toISOString().slice(0, 10),
+    count: 1,
+    botMsgIds: [600],
+    msgs: [{ role: 'user', content: 'Аренда Юнусабад' }, { role: 'assistant', content: 'Показал 2' }],
+    lastFilters: { deal: 'rent', district: ['Юнусабадский'] },
+    lastShown: [
+      {
+        num: 1,
+        id: 'olx_10',
+        title: '77-я серия 2/4/5',
+        price: '$550/мес',
+        district: 'Юнусабадский',
+        address: 'Ц-5',
+        raw_text: 'Полностью с мебелью и техникой, стиральная машина, кондиционер, кадастр готов.',
+        seller_name: 'Азиз',
+        phone: '+998901234567',
+        url: 'https://olx.uz/10',
+      },
+    ],
+    extraPool: [],
+  });
+
+  let receivedLastShown = null;
+  const res = await handleTgAiChat(
+    { chat: { id: -1001, type: 'supergroup' }, from: { id: 42 }, message_id: 601, text: 'подробнее про 1-й' },
+    'подробнее про 1-й',
+    savedStates.get('-1001:42'),
+    {
+      loadChat: async (c, u) => savedStates.get(`${c}:${u}`),
+      saveChat: async (c, u, st) => savedStates.set(`${c}:${u}`, st),
+      sendMessage: async () => ({ ok: true, result: { message_id: 602 } }),
+      editMessageText: async () => ({ ok: true, result: { message_id: 602 } }),
+      runListingChat: async (_msgs, _who, opts) => {
+        receivedLastShown = opts.lastShown;
+        return { ok: false, error: 'ai_unavailable' };
+      },
+    }
+  );
+  assert.ok(res.ok);
+  assert.equal(receivedLastShown.length, 1);
+  assert.equal(receivedLastShown[0].id, 'olx_10');
+  assert.ok(res.html.includes('Полностью с мебелью и техникой'));
+  assert.ok(res.html.includes('+998901234567'));
+  assert.equal(savedStates.get('-1001:42').lastShown[0].id, 'olx_10');
 });

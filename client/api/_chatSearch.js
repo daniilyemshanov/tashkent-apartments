@@ -6,10 +6,30 @@
 import { supabase } from './_supabase.js';
 import { DISTRICTS } from '../src/districts.js';
 import { getUsdRate } from './_fx.js';
+import { parsePriceRange, hasExplicitCurrency } from './_priceParser.js';
 
-const MAX_RESULTS = 8;
-const SNIPPET_CHARS = 500;
+const MAX_RESULTS = 20;
+const SNIPPET_CHARS = 700;
 const MIN_MARKET_SAMPLE = 8; // медиана по меньшей выборке — не основание для слов «дорого/дёшево» // кусок описания: по нему ИИ судит о ремонте, этаже, документах
+
+const HIDDEN_AGENT_PATTERNS = [
+  { re: /(?<!без\s)(?<!нет\s)комисси[яию]|50\s*%/iu, reason: 'упомянута комиссия / 50%' },
+  { re: /услуг[иа]\s+(?:ри[еэ]лтор|маклер|агентств)/iu, reason: 'услуги риелтора/агентства' },
+  { re: /есть\s+(?:и\s+)?другие\s+вариант/iu, reason: 'шаблон «есть другие варианты»' },
+  { re: /подбер[её]м\s+под\s+(?:ваш\s+)?бюджет/iu, reason: 'шаблон «подберём под бюджет»' },
+  { re: /база\s+квартир/iu, reason: 'упомянута база квартир' },
+  { re: /makler\s+xizmati|rieltor\s+xizmati|agentlik\s+xizmati/i, reason: 'makler/rieltor xizmati' },
+  { re: /(?<!komissiyasiz\s)komissiya|xizmat\s+haqi/i, reason: 'komissiya / xizmat haqi' },
+  { re: /boshqa\s+variantlar\s+bor/i, reason: 'boshqa variantlar bor' },
+];
+
+export function detectHiddenAgentSignal(row) {
+  const hay = `${row?.title || ''} ${row?.raw_text || ''} ${row?.text || ''} ${row?.seller_name || ''}`;
+  for (const { re, reason } of HIDDEN_AGENT_PATTERNS) {
+    if (re.test(hay)) return { matched: true, reason };
+  }
+  return null;
+}
 
 export const SEARCH_TOOL = {
   name: 'search_listings',
@@ -67,7 +87,10 @@ export function telegramPostLink(r) {
 async function baseCounts() {
   const count = async (build) => {
     let q = supabase.from('listings').select('id', { count: 'exact', head: true })
-      .neq('is_duplicate', true).neq('label_kind', 'agent').neq('flagged_agent', true);
+      .neq('is_archived', true)
+      .neq('is_duplicate', true)
+      .neq('label_kind', 'agent')
+      .neq('flagged_agent', true);
     const { count: n, error } = await build(q);
     return error ? null : n;
   };
@@ -132,17 +155,19 @@ async function marketComparison(rows, usdM2ById) {
   return out;
 }
 
-export async function searchListings(a = {}) {
-  const fx = await getUsdRate();
+export async function searchListings(a = {}, deps = {}) {
+  const db = deps.supabase || supabase;
+  const fx = deps.getUsdRate ? await deps.getUsdRate() : await getUsdRate();
   const rate = fx?.rate || null;
 
-  let q = supabase
+  let q = db
     .from('listings')
     .select(
-      'id,title,price,price_value,price_currency,district,rooms,area,label_kind,url,raw_text,image_url,published_at,created_at,' +
+      'id,title,price,price_value,price_currency,district,address,rooms,area,label_kind,url,raw_text,image_url,published_at,created_at,' +
         'deal_type,property_type,price_per_sqm,below_market,below_market_pct,deal_score,market_segment,urgency_phrase,price_drop_count,last_price_change_pct,' +
-        'telegram_chat_id,telegram_message_id,telegram_deleted'
+        'seller_name,phone,assigned_to,contacted,notes,telegram_chat_id,telegram_message_id,telegram_deleted'
     )
+    .neq('is_archived', true)
     .neq('is_duplicate', true)
     .neq('label_kind', 'agent')
     .neq('flagged_agent', true);
@@ -187,16 +212,28 @@ export async function searchListings(a = {}) {
   else if (a.sort === 'best_deal') q = q.order('deal_score', { ascending: false, nullsFirst: false });
   else q = q.order('created_at', { ascending: false });
 
-  const { data, error } = await q.limit(MAX_RESULTS);
+  const queryLimit = Math.min(20, Math.max(8, Number(a.limit) || MAX_RESULTS));
+  const { data, error } = await q.limit(queryLimit);
   if (error) return { error: error.message, items: [] };
 
   const rateInfo = fx ? { usd_rate: fx.rate, rate_date: fx.date, rate_source: fx.source } : { usd_rate: null };
-  if (!data?.length) return { count: 0, items: [], ...rateInfo, base: await baseCounts() };
+  if (!data?.length) return { count: 0, items: [], filteredAgents: [], ...rateInfo, base: await baseCounts() };
+
+  const filteredAgents = [];
+  const cleanRows = [];
+  for (const r of data) {
+    const sig = detectHiddenAgentSignal(r);
+    if (sig && (a.ownerOnly || a.filterHiddenAgents !== false)) {
+      filteredAgents.push({ id: r.id, reason: sig.reason });
+      continue;
+    }
+    cleanRows.push(r);
+  }
 
   const toUsd = (v, cur) => (v == null ? null : cur === 'UZS' ? (rate ? v / rate : null) : v);
-  const usdM2ById = new Map(data.map((r) => [r.id, toUsd(r.price_per_sqm, r.price_currency)]));
-  const market = await marketComparison(data, usdM2ById);
-  const items = data.map((r) => {
+  const usdM2ById = new Map(cleanRows.map((r) => [r.id, toUsd(r.price_per_sqm, r.price_currency)]));
+  const market = await marketComparison(cleanRows, usdM2ById);
+  const items = cleanRows.map((r) => {
     const usd = toUsd(r.price_value, r.price_currency);
     const usdM2 = toUsd(r.price_per_sqm, r.price_currency);
     return strip({
@@ -204,11 +241,17 @@ export async function searchListings(a = {}) {
       title: clip(r.title, 90),
       price: r.price_value ? `${r.price_value} ${r.price_currency || ''}`.trim() : clip(r.price, 30),
       usd: round(usd, usd > 20000 ? 100 : 1),
-      usd_m2: round(usdM2, 10),
+      usd_m2: r.deal_type === 'sale' ? round(usdM2, 10) : null,
       market: market.get(r.id) || null, // нет поля market = сравнить с рынком НЕЛЬЗЯ (мало данных в нашей базе)
       area: r.area,
       rooms: r.rooms,
       district: r.district,
+      address: clip(r.address, 120),
+      deal_type: r.deal_type,
+      seller_name: clip(r.seller_name, 60),
+      phone: r.phone || null,
+      assigned_to: r.assigned_to || null,
+      contacted: Boolean(r.contacted),
       seller: r.label_kind === 'owner' ? 'собственник' : r.label_kind === 'uncertain' ? 'неясно' : null,
       segment: r.market_segment === 'new_build' ? 'новостройка' : r.market_segment === 'secondary' ? 'вторичка' : null,
       below_market_pct: r.below_market && r.below_market_pct > 0 ? Math.round(r.below_market_pct) : null,
@@ -221,13 +264,15 @@ export async function searchListings(a = {}) {
       // описание стирается у объявлений старше ~7 дней — тогда ремонт оценить нельзя
       text: clip(r.raw_text, SNIPPET_CHARS),
       image: r.image_url || null,
+      telegram_chat_id: r.telegram_chat_id || null,
+      telegram_message_id: r.telegram_message_id || null,
     });
   });
 
   // links уходит не модели, а в карточки ответа (_aiChat.js вырезает это поле перед отправкой модели)
   const links = {};
-  for (const r of data) links[r.id] = telegramPostLink(r);
-  return { count: items.length, items, ...rateInfo, market_compared: items.filter((i) => i.market).length, links };
+  for (const r of cleanRows) links[r.id] = telegramPostLink(r);
+  return { count: items.length, items, filteredAgents, ...rateInfo, market_compared: items.filter((i) => i.market).length, links };
 }
 
 export async function marketStats(a = {}) {
@@ -253,4 +298,140 @@ export async function marketStats(a = {}) {
     .filter((r) => r.median_usd_per_m2)
     .sort((x, y) => String(x.district).localeCompare(String(y.district), 'ru'));
   return { count: rows.length, rows, note: 'медиана за ~45 дней, в USD; sample < 8 — ненадёжно' };
+}
+
+const CYR_LAT_MAP = {
+  а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'yo', ж: 'j', з: 'z',
+  и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r',
+  с: 's', т: 't', у: 'u', ф: 'f', х: 'x', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'sh',
+  ъ: '', ы: 'i', ь: '', э: 'e', ю: 'yu', я: 'ya', ў: 'o', қ: 'q', ғ: 'g', ҳ: 'h',
+};
+
+function toLat(s) {
+  let out = '';
+  for (const ch of String(s || '').toLowerCase()) out += CYR_LAT_MAP[ch] ?? ch;
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+export function normalizeLandmarkVariants(raw) {
+  const cleaned = String(raw || '')
+    .replace(/[·•,;]+/g, ' ')
+    .replace(/(?:^|\s)(?:жк|jk|массив|квартал|кв-л|район|ориентир|улица|ул\.?)(?=\s|$)/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || cleaned.length < 3) return [];
+  const lower = cleaned.toLowerCase();
+  const lat = toLat(lower);
+  return [...new Set([lower, lat].filter((v) => v.length >= 3))];
+}
+
+export function matchesLandmark(row, landmarkVariants) {
+  if (!landmarkVariants?.length) return false;
+  const hayRaw = `${row.title || ''} ${row.address || ''} ${row.raw_text || ''}`.toLowerCase();
+  const hayLat = toLat(hayRaw);
+  return landmarkVariants.some((v) => hayRaw.includes(v) || hayLat.includes(v));
+}
+
+/**
+ * Локальный парсер фильтров из свободного текста (fallback для /ai и доклейка уточнений).
+ */
+export function parseLocalSearchFilters(text, prev = {}) {
+  const src = String(text || '').trim();
+  const out = {
+    deal: prev.deal || null,
+    type: prev.type || null,
+    district: Array.isArray(prev.district) ? [...prev.district] : [],
+    rooms: Array.isArray(prev.rooms) ? [...prev.rooms] : [],
+    priceMin: prev.priceMin ?? null,
+    priceMax: prev.priceMax ?? null,
+    currency: prev.currency || null,
+    landmark: prev.landmark || null,
+    ownerOnly: Boolean(prev.ownerOnly),
+  };
+
+  if (/(?<![\p{L}\p{N}])(?:только\s+от\s+собственник|только\s+собственник|без\s+агент|без\s+ри[еэ]лтор|без\s+маклер|убери\s+маклер|от\s+хозяин)/iu.test(src)) {
+    out.ownerOnly = true;
+  }
+
+  if (/(?<![\p{L}\p{N}])(?:аренд|снять|сда|ijara)/iu.test(src)) out.deal = 'rent';
+  else if (/(?<![\p{L}\p{N}])(?:покупк|куп|продаж|сотиб|sotib)/iu.test(src)) out.deal = 'sale';
+
+  if (/(?<![\p{L}\p{N}])(?:дом|участ|ховли|hovli)/iu.test(src)) out.type = 'house';
+  else if (/(?<![\p{L}\p{N}])(?:коммерц|офис|магазин|склад|помещен)/iu.test(src)) out.type = 'commercial';
+  else if (/(?<![\p{L}\p{N}])(?:кварт|однушк|двушк|трешк|трёшк|студи|kvartir)/iu.test(src)) out.type = 'apartment';
+
+  const foundDistricts = [];
+  for (const d of DISTRICTS) {
+    const stem = d.toLowerCase().replace(/(?:ский|ская|ское)$/, '');
+    if (src.toLowerCase().includes(stem)) foundDistricts.push(d);
+  }
+  if (foundDistricts.length) out.district = [...new Set(foundDistricts)];
+
+  const roomsMatches = [...src.matchAll(/(\d)\s*-?\s*(?:комн|xona|хона)/gi)].map((m) => Number(m[1]));
+  if (roomsMatches.length) out.rooms = [...new Set(roomsMatches.map((n) => (n >= 5 ? 5 : n)))];
+
+  const pr = parsePriceRange(src);
+  if (pr) {
+    out.priceMin = pr.min;
+    out.priceMax = pr.max;
+    out.currency = pr.currency;
+  }
+
+  // Извлекаем ориентир/ЖК после · или из текста, убирая служебные слова бюджета/сделки
+  const afterDot = src.match(/[·•]\s*([^·\n]+)/);
+  let landmarkCand = afterDot ? afterDot[1] : null;
+  if (landmarkCand) {
+    landmarkCand = landmarkCand
+      .replace(/(?<![\p{L}\p{N}])(?:аренд[ауы]?|покупк[ауи]?|продаж[ауе]?|до|от|млн|сум|usd|\$|у\.е\.|да)(?![\p{L}\p{N}])/giu, ' ')
+      .replace(/\d+/g, ' ')
+      .replace(/[;,.!?]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  if (!landmarkCand || landmarkCand.length < 3) {
+    const zhkMatch = src.match(/(?:ЖК|JK|массив|ориентир)\s+([A-Za-zА-Яа-яёЁ0-9'-]{3,30})/i);
+    if (zhkMatch) landmarkCand = zhkMatch[0];
+  }
+  if (landmarkCand && landmarkCand.length >= 3) {
+    out.landmark = landmarkCand.replace(/^(?:ЖК|JK|массив)\s+/i, '').trim();
+  }
+
+  return {
+    filters: out,
+    assumedUsd: Boolean(pr && !hasExplicitCurrency(src) && pr.currency === 'USD'),
+  };
+}
+
+/**
+ * Честное 2-уровневое ранжирование:
+ *  1) exact — точное совпадение по ориентиру/ЖК/массиву
+ *  2) fallback — запасные в том же районе (только если exact < 5)
+ */
+export function splitExactAndFallback(rows, landmark, limit = 5) {
+  const variants = normalizeLandmarkVariants(landmark);
+  if (!variants.length) {
+    const list = rows || [];
+    return { exact: list.slice(0, limit), fallback: [], extraPool: list.slice(limit, limit + 10), hasLandmarkFilter: false };
+  }
+  const exact = [];
+  const rest = [];
+  for (const r of rows || []) {
+    if (matchesLandmark(r, variants)) exact.push(r);
+    else rest.push(r);
+  }
+  const exactTop = exact.slice(0, limit);
+  const fallback = exactTop.length < limit ? rest.slice(0, limit - exactTop.length) : [];
+  const shownIds = new Set([...exactTop, ...fallback].map((r) => r.id));
+  const extraPool = [...exact.slice(limit), ...rest].filter((r) => !shownIds.has(r.id)).slice(0, 10);
+  return { exact: exactTop, fallback, extraPool, hasLandmarkFilter: true };
+}
+
+export async function searchListingsTwoTier(filters = {}, deps = {}) {
+  const res = await searchListings({ ...filters, text: undefined, limit: 20 }, deps);
+  if (res.error) return { ...res, exact: [], fallback: [], extraPool: [], filteredAgents: [], hasLandmarkFilter: Boolean(filters.landmark) };
+  const split = splitExactAndFallback(res.items || [], filters.landmark, 5);
+  return {
+    ...res,
+    ...split,
+  };
 }

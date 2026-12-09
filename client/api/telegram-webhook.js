@@ -37,6 +37,8 @@ import { parseSearchQuery } from './_aiSearch.js';
 import { runChatHelper, getHint, HELP_TEXT, menuKeyboard } from './_chatHelper.js';
 import { throwOnSupabaseError } from './_dbErrors.js';
 import { handleTgAiChat, loadContinuation } from './_tgAiChat.js';
+import { mapSearchUrl } from './_mapLinks.js';
+import { telegramPostLink } from './_chatSearch.js';
 
 const WEBHOOK_SECRET = process.env.TELEGRAM_WEBHOOK_SECRET || '';
 
@@ -437,16 +439,44 @@ function filtersSummary(filters) {
   return parts.filter(Boolean).join(' · ');
 }
 
+function formatRelativeDay(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const days = Math.floor((Date.now() - d.getTime()) / 86400000);
+  if (days <= 0) return 'сегодня';
+  if (days === 1) return 'вчера';
+  return `${days} дн. назад`;
+}
+
 function listingLine(l) {
   const badge = l.label_kind === 'owner' ? '✅' : l.label_kind === 'agent' ? '🏢' : '📋';
-  const roomsPart = l.rooms ? `${l.rooms}-комн. ` : '';
-  const areaPart = l.area ? `, ${l.area} м²` : '';
-  const districtPart = l.district ? ` · 📍 ${l.district}` : '';
-  return (
-    `${badge} <b>${roomsPart}${escapeHtml(l.title)}${areaPart}</b>\n` +
-    `💰 ${escapeHtml(l.price || 'цена не указана')}${districtPart}\n` +
-    `${escapeHtml(l.url)}`
-  );
+  const parts = [];
+  if (l.rooms) parts.push(`${l.rooms}-комн`);
+  if (l.area) parts.push(`${l.area} м²`);
+  if (l.floor) parts.push(l.floors_total ? `${l.floor}/${l.floors_total} эт.` : `${l.floor} эт.`);
+  let priceStr = l.price || 'цена не указана';
+  if (l.price_value && l.price_currency === 'USD') {
+    priceStr = `$${Math.round(Number(l.price_value)).toLocaleString('ru').replace(/,/g, ' ')}${l.deal_type === 'rent' ? '/мес' : ''}`;
+  }
+  parts.push(priceStr);
+  const head = `${badge} <b>${escapeHtml(parts.join(' · '))}</b>`;
+
+  const meta = [];
+  if (l.district) meta.push(`📍 ${escapeHtml(l.district)}`);
+  const fresh = formatRelativeDay(l.published_at || l.created_at);
+  if (fresh) meta.push(fresh);
+  if (l.assigned_to) meta.push(`👤 В работе: ${escapeHtml(l.assigned_to)}`);
+  else if (l.contacted) meta.push('✅ Связались');
+  if (l.phone) meta.push(`📞 ${escapeHtml(l.phone)}`);
+
+  const mapUrl = mapSearchUrl([l.title, l.district, 'Ташкент'].filter(Boolean).join(', '));
+  const tgUrl = telegramPostLink(l);
+  const links = [`<a href="${escapeHtml(l.url)}">Источник</a>`];
+  if (tgUrl) links.push(`<a href="${escapeHtml(tgUrl)}">Пост в группе</a>`);
+  if (mapUrl) links.push(`<a href="${escapeHtml(mapUrl)}">Яндекс.Карты</a>`);
+
+  return [head, meta.length ? meta.join(' · ') : escapeHtml(l.title || ''), links.join(' · ')].filter(Boolean).join('\n');
 }
 
 // ---------- price range in UZS for comparison ----------
@@ -469,11 +499,13 @@ async function runSearch(filters) {
   const cutoff = new Date(Date.now() - SEARCH_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
 
   let query = supabase.from('listings')
-    .select('title,price,price_value,price_currency,district,rooms,area,url,label_kind,created_at')
+    .select('id,title,price,price_value,price_currency,deal_type,district,rooms,area,floor,floors_total,url,label_kind,created_at,published_at,phone,assigned_to,contacted,telegram_chat_id,telegram_message_id')
     .order('created_at', { ascending: false })
     .limit(SEARCH_MAX_ROWS)
     .eq('label_kind', 'owner')
+    .not('flagged_agent', 'is', true)
     .not('is_duplicate', 'is', true)
+    .not('is_archived', 'is', true)
     .gte('created_at', cutoff);
 
   if (filters.dealType) query = query.eq('deal_type', filters.dealType);
@@ -520,11 +552,32 @@ async function runSearch(filters) {
   const rank = { owner: 0, unchecked: 1, uncertain: 2, agent: 3 };
   results.sort((a, b) => (rank[a.label_kind] ?? 1) - (rank[b.label_kind] ?? 1) || new Date(b.created_at) - new Date(a.created_at));
   console.log(JSON.stringify({ event: 'supabase_query', operation: 'runSearch', rows: results.length, results: results.length, duration_ms: Date.now() - started }));
-  return results.map((l) => ({ title: l.title, price: l.price, district: l.district, rooms: l.rooms, area: l.area, url: l.url, label_kind: l.label_kind }));
+  return results.map((l) => ({
+    id: l.id,
+    title: l.title,
+    price: l.price,
+    price_value: l.price_value,
+    price_currency: l.price_currency,
+    deal_type: l.deal_type,
+    district: l.district,
+    rooms: l.rooms,
+    area: l.area,
+    floor: l.floor,
+    floors_total: l.floors_total,
+    url: l.url,
+    label_kind: l.label_kind,
+    created_at: l.created_at,
+    published_at: l.published_at,
+    phone: l.phone,
+    assigned_to: l.assigned_to,
+    contacted: l.contacted,
+    telegram_chat_id: l.telegram_chat_id,
+    telegram_message_id: l.telegram_message_id,
+  }));
 }
 
 async function renderResultsPage(chatId, messageId, state) {
-  const { results, offset, filters } = state;
+  const { results, offset, filters, currencyHint } = state;
   const page = results.slice(offset, offset + RESULTS_PAGE_SIZE);
   const hasMore = offset + RESULTS_PAGE_SIZE < results.length;
   const hasPrev = offset > 0;
@@ -536,6 +589,7 @@ async function renderResultsPage(chatId, messageId, state) {
     const header = `🔎 Найдено: ${results.length}\n<i>${filtersSummary(filters)}</i>\n\n`;
     text = header + page.map(listingLine).join('\n\n');
   }
+  if (currencyHint) text += `\n\n<i>${currencyHint}</i>`;
 
   await editMessageText(chatId, messageId, text, { reply_markup: { inline_keyboard: resultsKeyboard(hasMore, hasPrev) } });
 }
@@ -596,6 +650,23 @@ async function handleCallback(update) {
   }
   if (data.startsWith('mn:')) {
     await handleMenuCallback(cb, data.slice(3));
+    return;
+  }
+  if (data.startsWith('ai_deal:')) {
+    const deal = data.slice('ai_deal:'.length);
+    if (!cb.synthetic) await answerCallbackQuery(cb.id);
+    const syntheticMsg = {
+      chat: cb.message.chat,
+      from: cb.from,
+      text: deal === 'rent' ? 'Аренда' : 'Покупка',
+      message_id: messageId,
+      message_thread_id: cb.message.message_thread_id,
+      reply_to_message: cb.message,
+    };
+    const aiState = await loadContinuation(syntheticMsg);
+    await handleTgAiChat(syntheticMsg, syntheticMsg.text, aiState || undefined, {
+      canFlagAgent: (msg) => ALLOWED_CHAT_IDS.has(Number(msg?.chat?.id)),
+    });
     return;
   }
 
@@ -781,18 +852,20 @@ async function handlePriceTextReply(message) {
     return true;
   }
 
+  if (/(?:аренд|снять|сда[её]тся)/i.test(message.text)) session.filters.dealType = 'rent';
+  else if (/(?:покуп|купить|продаж)/i.test(message.text)) session.filters.dealType = 'sale';
   session.filters.priceRange = parsed;
+  session.currencyHint = !hasExplicitCurrency(message.text)
+    ? (parsed.currency === 'USD'
+        ? 'ℹ️ Валюту не указали — считаю в $ (для сумов допишите «млн»).'
+        : 'ℹ️ Валюту не указали — считаю в сумах (для долларов допишите «$»).')
+    : null;
   const results = await runSearch(session.filters);
   session.step = 'results';
   session.results = results;
   session.offset = 0;
   await renderResultsPage(chatId, session.menuMessageId, session);
   await saveSession(chatId, userId, session);
-  if (!hasExplicitCurrency(message.text)) {
-    const unit = parsed.currency === 'USD' ? 'долларах ($)' : 'сумах';
-    const hint = parsed.currency === 'USD' ? 'Нужны сумы — допишите «млн», например <code>300-800 млн</code>.' : 'Нужны доллары — допишите «$», например <code>300-500$</code>.';
-    await sendMessage(chatId, `ℹ️ Валюту вы не указали — считаю цену в ${unit}. ${hint}`, threadExtra(message.message_thread_id));
-  }
   return true;
 }
 
@@ -1105,13 +1178,17 @@ async function handleMessage(message) {
       );
       return;
     }
-    await handleTgAiChat(message, queryText);
+    await handleTgAiChat(message, queryText, null, {
+      canFlagAgent: (msg) => ALLOWED_CHAT_IDS.has(Number(msg?.chat?.id)),
+    });
     return;
   }
-  if (message.text && !cmd && message.reply_to_message?.from?.is_bot) {
+  if (message.text && !cmd) {
     const aiState = await loadContinuation(message);
     if (aiState) {
-      await handleTgAiChat(message, message.text, aiState);
+      await handleTgAiChat(message, message.text, aiState, {
+        canFlagAgent: (msg) => ALLOWED_CHAT_IDS.has(Number(msg?.chat?.id)),
+      });
       return;
     }
   }

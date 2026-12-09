@@ -9,12 +9,116 @@ import { supabase } from './_supabase.js';
 import { sendMessage, editMessageText, escapeHtml } from './_telegramApi.js';
 import { runListingChat } from './_aiChat.js';
 import { throwOnSupabaseError } from './_dbErrors.js';
+import { mapSearchUrl } from './_mapLinks.js';
+import {
+  parseLocalSearchFilters,
+  searchListingsTwoTier,
+  telegramPostLink,
+} from './_chatSearch.js';
 
 const SESSION_TTL_MS = 6 * 60 * 60 * 1000; // через 6 часов тишины диалог начинается заново
+const ACTIVE_CONTINUATION_TTL_MS = 15 * 60 * 1000; // 15 мин для коротких уточнений без Reply
 const DAILY_LIMIT = Number(process.env.TG_AI_DAILY_LIMIT) || 30; // сообщений на человека в сутки (защита бюджета)
 const KEEP_MSGS = 8;
 const MAX_TG_CHARS = 4096; // жёсткий лимит Telegram на длину сообщения
 const RESET_RE = /^(сброс|новый|новая|заново|reset|new)$/i;
+const SHORT_REFINEMENT_RE = /(?:аренд|покуп|продаж|снять|купить|до\s*\d|от\s*\d|\d+\s*\$|млн|комн|^да\b|собственник|без\s+агент|без\s+маклер|подробн|мебел|сравни|лучше|агент|риелтор|риэлтор|маклер|№\s*\d|\d+\s*-?\s*й|перв|втор|трет|четверт|пят)/iu;
+
+const ORDINAL_MAP = {
+  первый: 1, первого: 1, первом: 1, первыйй: 1,
+  второй: 2, второго: 2, втором: 2,
+  третий: 3, третьего: 3, третьем: 3,
+  четвертый: 4, четвёртый: 4, четвертого: 4, четвёртого: 4,
+  пятый: 5, пятого: 5, пятом: 5,
+};
+
+export function parseAgentFlagCommand(text) {
+  const src = String(text || '').trim();
+  if (!/(?:агент|риелтор|риэлтор|маклер|посредник)/iu.test(src)) return null;
+  if (/^(?:только|без)\s/iu.test(src) || /без\s+(?:агент|риелтор|риэлтор|маклер|посредник)/iu.test(src)) return null;
+  const numMatch = src.match(/(?:№|#)\s*(\d{1,2})|(\d{1,2})\s*-?\s*(?:й|ой|ий|ый|м|го|му)?(?=\s|$|,)/iu);
+  if (numMatch) {
+    const n = Number(numMatch[1] || numMatch[2]);
+    if (n >= 1 && n <= 10) return n;
+  }
+  for (const [word, n] of Object.entries(ORDINAL_MAP)) {
+    if (new RegExp(`(?<![\\p{L}\\p{N}])${word}(?![\\p{L}\\p{N}])`, 'iu').test(src)) return n;
+  }
+  return null;
+}
+
+function parseShownDetailNumbers(text) {
+  const src = String(text || '').trim();
+  if (!/(?:подробн|детал|мебел|ремонт|этаж|сравни|лучше|про\s+\d|в\s+\d|\d\s*-?\s*(?:й|м)|перв|втор|трет)/iu.test(src)) return [];
+  const nums = [];
+  for (const m of src.matchAll(/(?:№|#)?\s*(\d{1,2})\s*(?:-?\s*(?:й|ой|ий|ый|м|го|му))?(?![\p{L}\p{N}])/giu)) {
+    const n = Number(m[1]);
+    if (n >= 1 && n <= 10) nums.push(n);
+  }
+  for (const [word, n] of Object.entries(ORDINAL_MAP)) {
+    if (new RegExp(`(?<![\\p{L}\\p{N}])${word}(?![\\p{L}\\p{N}])`, 'iu').test(src)) nums.push(n);
+  }
+  return [...new Set(nums)];
+}
+
+function toShownItem(it, num) {
+  if (!it) return null;
+  const priceStr = it.usd
+    ? `$${Math.round(it.usd).toLocaleString('ru').replace(/,/g, ' ')}${it.deal_type === 'rent' ? '/мес' : ''}`
+    : it.price || null;
+  return {
+    num,
+    id: it.id,
+    title: it.title || null,
+    price: priceStr,
+    usd: it.usd ?? null,
+    usd_m2: it.usd_m2 ?? null,
+    deal_type: it.deal_type || null,
+    rooms: it.rooms ?? null,
+    area: it.area ?? null,
+    district: it.district || null,
+    address: it.address || null,
+    raw_text: String(it.raw_text || it.text || '').slice(0, 700) || null,
+    seller_name: it.seller_name || null,
+    phone: it.phone || null,
+    url: it.url || null,
+    telegram_chat_id: it.telegram_chat_id || null,
+    telegram_message_id: it.telegram_message_id || null,
+    posted: it.posted || null,
+    assigned_to: it.assigned_to || null,
+    contacted: Boolean(it.contacted),
+  };
+}
+
+export function formatShownItemDetails(items) {
+  return items
+    .map((it) => {
+      const head = `<b>#${it.num}. ${escapeHtml(it.title || 'Вариант')}</b>${it.price ? ` · ${escapeHtml(it.price)}` : ''}`;
+      const loc = [it.district, it.address].filter(Boolean).join(', ');
+      const meta = [loc ? `📍 ${escapeHtml(loc)}` : null, it.seller_name ? `👤 ${escapeHtml(it.seller_name)}` : null, it.phone ? `📞 ${escapeHtml(it.phone)}` : null]
+        .filter(Boolean)
+        .join(' · ');
+      const desc = it.raw_text ? `\n<blockquote>${escapeHtml(it.raw_text)}</blockquote>` : '';
+      const mapUrl = mapSearchUrl([it.address || it.title, it.district, 'Ташкент'].filter(Boolean).join(', '));
+      const links = linkLine({ url: it.url, tg: telegramPostLink(it), map: mapUrl });
+      return [head, meta, desc, links].filter(Boolean).join('\n');
+    })
+    .join('\n\n')
+    .slice(0, MAX_TG_CHARS);
+}
+
+async function flagListingAsAgent(listingId, actorName) {
+  const { error } = await supabase
+    .from('listings')
+    .update({
+      flagged_agent: true,
+      flagged_by: actorName,
+      flagged_at: new Date().toISOString(),
+      label_kind: 'agent',
+    })
+    .eq('id', listingId);
+  throwOnSupabaseError('flagListingAsAgent', error);
+}
 
 const ERROR_TEXT = {
   ai_unavailable: '⚠️ ИИ не настроен (нет ANTHROPIC_API_KEY на сервере).',
@@ -40,13 +144,104 @@ async function saveChat(chatId, userId, state) {
   throwOnSupabaseError('saveAiChat', error);
 }
 
-/** true, если это ответ на сообщение ИИ-чата этого же человека (и диалог ещё не протух). */
-export async function loadContinuation(message) {
+/** true, если это ответ на любое сообщение бота из ИИ-диалога или короткое уточнение в активной 15-мин сессии. */
+export async function loadContinuation(message, loadChatImpl = loadChat) {
+  if (!message?.text || !message.from?.id || !message.chat?.id) return null;
+  const state = await loadChatImpl(message.chat.id, message.from.id);
+  if (!state?.ts) return null;
+
   const replyTo = message.reply_to_message;
-  if (!message.text || !replyTo?.from?.is_bot || !message.from?.id) return null;
-  const state = await loadChat(message.chat.id, message.from.id);
-  if (!state?.botMsgIds?.includes(replyTo.message_id)) return null;
-  return state;
+  if (replyTo?.from?.is_bot) {
+    if (Date.now() - state.ts > SESSION_TTL_MS) return null;
+    if (state.botMsgIds?.includes(replyTo.message_id)) return state;
+    return null;
+  }
+
+  if (Date.now() - state.ts <= ACTIVE_CONTINUATION_TTL_MS) {
+    if (message.chat.type === 'private') return state;
+    if (message.text.trim().length <= 80 && SHORT_REFINEMENT_RE.test(message.text)) return state;
+  }
+  return null;
+}
+
+function formatFreshness(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const days = Math.floor((Date.now() - d.getTime()) / 86400000);
+  if (days <= 0) return 'сегодня';
+  if (days === 1) return 'вчера';
+  return `${days} дн. назад`;
+}
+
+function formatItemCard(item, idx, linksMap) {
+  const roomsPart = item.rooms ? `${item.rooms}-комн` : null;
+  const areaPart = item.area ? `${item.area} м²` : null;
+  const priceStr = item.usd
+    ? `$${Math.round(item.usd).toLocaleString('ru').replace(/,/g, ' ')}${item.deal_type === 'rent' ? '/мес' : ''}`
+    : item.price || 'цена не указана';
+  const sqmPart = item.deal_type === 'sale' && item.usd_m2 ? ` ($${Math.round(item.usd_m2).toLocaleString('ru').replace(/,/g, ' ')}/м²)` : '';
+  const head = [roomsPart, areaPart, priceStr].filter(Boolean).join(' · ');
+
+  const meta = [];
+  if (item.district) meta.push(`📍 ${escapeHtml(item.district)}`);
+  const fresh = formatFreshness(item.posted);
+  if (fresh) meta.push(fresh);
+  if (item.assigned_to) meta.push(`👤 В работе: ${escapeHtml(item.assigned_to)}`);
+  else if (item.contacted) meta.push('✅ Связались');
+  if (item.phone) meta.push(`📞 ${escapeHtml(item.phone)}`);
+
+  const mapUrl = mapSearchUrl([item.title, item.district, 'Ташкент'].filter(Boolean).join(', '));
+  const tgLink = linksMap?.[item.id] || telegramPostLink(item);
+  const linkStr = linkLine({ url: item.url, tg: tgLink, map: mapUrl });
+
+  return `<b>${idx}. ${escapeHtml(head)}</b>${escapeHtml(sqmPart)}\n${meta.join(' · ')}\n${linkStr}`;
+}
+
+export function formatLocalSearchResponse(searchRes, { filters, assumedUsd = false } = {}) {
+  const exact = searchRes.exact || [];
+  const fallback = searchRes.fallback || [];
+  const linksMap = searchRes.links || {};
+  const landmark = filters?.landmark;
+  const distName = filters?.district?.[0] || 'этом районе';
+
+  const sections = [];
+  let idx = 1;
+  if (landmark) {
+    if (exact.length > 0) {
+      sections.push(
+        `🎯 <b>Точно по «${escapeHtml(landmark)}» (${exact.length}):</b>\n\n` +
+          exact.map((it) => formatItemCard(it, idx++, linksMap)).join('\n\n')
+      );
+    } else {
+      sections.push(`По «${escapeHtml(landmark)}» в базе сейчас 0 вариантов.${fallback.length ? ` Вот ближайшие в ${escapeHtml(distName)}:` : ''}`);
+    }
+    if (fallback.length > 0) {
+      sections.push(
+        `📍 <b>Ещё в ${escapeHtml(distName)} (${fallback.length}):</b>\n\n` +
+          fallback.map((it) => formatItemCard(it, idx++, linksMap)).join('\n\n')
+      );
+    }
+  } else if (exact.length > 0) {
+    sections.push(
+      `Найдено <b>${exact.length} вариантов</b>:\n\n` +
+        exact.map((it) => formatItemCard(it, idx++, linksMap)).join('\n\n')
+    );
+  } else {
+    sections.push('😕 По вашему запросу в базе ничего не нашлось. Попробуйте расширить бюджет или район.');
+  }
+
+  if (assumedUsd) {
+    sections.push('<i>ℹ️ Валюту не указали — ищу в $ (для сумов допишите «млн»).</i>');
+  }
+
+  const filtered = searchRes.filteredAgents || [];
+  if (filtered.length > 0) {
+    const reasons = [...new Set(filtered.map((f) => f.reason).filter(Boolean))].slice(0, 2).join(', ');
+    sections.push(`🛡 Отсеял ${filtered.length} похожих на риелтора${reasons ? ` (${escapeHtml(reasons)})` : ''}`);
+  }
+
+  return sections.join('\n\n').slice(0, MAX_TG_CHARS);
 }
 
 const hostLabel = (url) => {
@@ -117,61 +312,182 @@ export function formatAnswer(replyRaw, cards, firstTurn) {
  * @param {string} text текст вопроса (после /ai или тело ответа)
  * @param {object|null} state уже загруженное состояние (для продолжения)
  */
-export async function handleTgAiChat(message, text, state = null) {
+export async function handleTgAiChat(message, text, state = null, deps = {}) {
+  const sendMsg = deps.sendMessage || sendMessage;
+  const editMsg = deps.editMessageText || editMessageText;
+  const loadChatFn = deps.loadChat || loadChat;
+  const saveChatFn = deps.saveChat || saveChat;
+  const runChatFn = deps.runListingChat || runListingChat;
+  const twoTierSearchFn = deps.searchListingsTwoTier || searchListingsTwoTier;
+
   const chatId = message.chat.id;
   const userId = message.from.id;
   const threadId = message.message_thread_id;
   const extra = threadExtra(threadId);
 
   if (RESET_RE.test(text.trim())) {
-    await saveChat(chatId, userId, { msgs: [], botMsgIds: [], day: state?.day || today(), count: state?.count || 0, ts: Date.now() });
-    await sendMessage(chatId, '🧹 Начали заново. Опишите, что ищете: <code>/ai 2-комнатная на аренду в Чиланзаре до 500$</code>', extra);
-    return;
+    await saveChatFn(chatId, userId, { msgs: [], botMsgIds: [], lastFilters: null, day: state?.day || today(), count: state?.count || 0, ts: Date.now() });
+    const sent = await sendMsg(chatId, '🧹 Начали заново. Опишите, что ищете: <code>/ai 2-комнатная на аренду в Чиланзаре до 500$</code>', extra);
+    return { ok: true, botMsgId: sent?.result?.message_id };
   }
 
-  const cur = state || (await loadChat(chatId, userId)) || {};
+  const cur = state || (await loadChatFn(chatId, userId)) || {};
   const fresh = !cur.ts || Date.now() - cur.ts > SESSION_TTL_MS;
   const msgs = fresh ? [] : cur.msgs || [];
+  const prevFilters = fresh ? {} : cur.lastFilters || {};
   const day = today();
   const count = cur.day === day ? cur.count || 0 : 0;
 
   if (count >= DAILY_LIMIT) {
-    await sendMessage(chatId, `⛔ Дневной лимит ИИ-чата (${DAILY_LIMIT} сообщений) исчерпан, завтра снова. Обычный поиск работает: /search`, extra);
-    return;
+    await sendMsg(chatId, `⛔ Дневной лимит ИИ-чата (${DAILY_LIMIT} сообщений) исчерпан, завтра снова. Обычный поиск работает: /search`, extra);
+    return { ok: false, error: 'daily_limit' };
   }
-
-  const placeholder = await sendMessage(chatId, '💬 Думаю, ищу по базе…', { ...extra, reply_to_message_id: message.message_id });
-  const placeholderId = placeholder?.result?.message_id;
 
   const userText = text.slice(0, 800);
-  const result = await runListingChat([...msgs, { role: 'user', content: userText }], `tg:${userId}`);
+  const lastShown = Array.isArray(cur.lastShown) ? cur.lastShown : [];
+  const extraPool = Array.isArray(cur.extraPool) ? cur.extraPool : [];
 
-  if (!result.ok) {
-    const err = ERROR_TEXT[result.error] || '⚠️ Не получилось получить ответ, попробуйте ещё раз.';
-    if (placeholderId) await editMessageText(chatId, placeholderId, err);
-    else await sendMessage(chatId, err, extra);
-    return;
+  // 1) Интерактивная пометка агента прямо в диалоге («3-й это агент», «№2 риелтор»)
+  const flagNum = !fresh ? parseAgentFlagCommand(userText) : null;
+  if (flagNum && lastShown.length > 0) {
+    const allowed = deps.canFlagAgent ? deps.canFlagAgent(message) : true;
+    if (!allowed) {
+      await sendMsg(chatId, '⛔ Нет прав для пометки объявлений в этом чате.', extra);
+      return { ok: false, error: 'forbidden' };
+    }
+    const targetIdx = lastShown.findIndex((it) => it.num === flagNum);
+    if (targetIdx === -1) {
+      await sendMsg(chatId, `Не нашёл вариант #${flagNum} среди последних показанных.`, extra);
+      return { ok: false, error: 'not_found' };
+    }
+    const target = lastShown[targetIdx];
+    const actorName = [message.from.first_name, message.from.last_name].filter(Boolean).join(' ') || message.from.username || String(userId);
+    const flagFn = deps.flagAgent || flagListingAsAgent;
+    await flagFn(target.id, actorName);
+
+    const nextShown = lastShown.filter((it) => it.num !== flagNum);
+    const nextPool = [...extraPool];
+    const replacementRaw = nextPool.shift();
+    let replyHtml = `🚫 Пометил вариант #${flagNum} как агента и убрал из поиска.`;
+    if (replacementRaw) {
+      const replacement = toShownItem(replacementRaw, flagNum);
+      nextShown.push(replacement);
+      nextShown.sort((a, b) => a.num - b.num);
+      replyHtml += `\n\nЗамена из того же поиска:\n${formatItemCard(replacement, flagNum, {})}`;
+    }
+
+    const sent = await sendMsg(chatId, replyHtml, { ...extra, reply_to_message_id: message.message_id });
+    const botMsgId = sent?.result?.message_id;
+    await saveChatFn(chatId, userId, {
+      msgs: [...msgs, { role: 'user', content: userText }, { role: 'assistant', content: `Пометил #${flagNum} как агента.` }].slice(-KEEP_MSGS),
+      botMsgIds: [...(cur.botMsgIds || []), botMsgId].filter(Boolean).slice(-12),
+      lastFilters: prevFilters,
+      lastShown: nextShown,
+      extraPool: nextPool,
+      day,
+      count: count + 1,
+      ts: Date.now(),
+    });
+    return { ok: true, html: replyHtml, botMsgId, flaggedId: target.id, replacementId: replacementRaw?.id || null };
   }
 
-  const html = formatAnswer(result.replyRaw, result.cards, msgs.length === 0);
+  const { filters: localFilters, assumedUsd } = parseLocalSearchFilters(userText, prevFilters);
+
+  // Если тип сделки ещё не указан, сразу показываем быстрые кнопки + число вариантов в базе вместо сухого допроса
+  if (!localFilters.deal && msgs.length === 0) {
+    const [rentRes, saleRes] = await Promise.all([
+      twoTierSearchFn({ ...localFilters, deal: 'rent' }),
+      twoTierSearchFn({ ...localFilters, deal: 'sale' }),
+    ]);
+    const rentCount = (rentRes.exact?.length || 0) + (rentRes.fallback?.length || 0);
+    const saleCount = (saleRes.exact?.length || 0) + (saleRes.fallback?.length || 0);
+    const scopeLabel = localFilters.landmark || localFilters.district?.[0] || 'базе';
+    const promptText =
+      `По «<b>${escapeHtml(scopeLabel)}</b>» в базе сейчас: <b>${rentCount}</b> в аренду, <b>${saleCount}</b> в продажу.\n` +
+      `Выберите кнопкой или допишите бюджет (например: <code>Аренда до 700$</code>):`;
+    const sent = await sendMsg(chatId, promptText, {
+      ...extra,
+      reply_to_message_id: message.message_id,
+      reply_markup: {
+        inline_keyboard: [[
+          { text: `🔑 Аренда (${rentCount})`, callback_data: 'ai_deal:rent' },
+          { text: `🏠 Покупка (${saleCount})`, callback_data: 'ai_deal:sale' },
+        ]],
+      },
+    });
+    const botMsgId = sent?.result?.message_id;
+    await saveChatFn(chatId, userId, {
+      msgs: [...msgs, { role: 'user', content: userText }],
+      botMsgIds: [...(fresh ? [] : cur.botMsgIds || []), botMsgId].filter(Boolean).slice(-12),
+      lastFilters: localFilters,
+      day,
+      count: count + 1,
+      ts: Date.now(),
+    });
+    return { ok: true, html: promptText, botMsgId };
+  }
+
+  const placeholder = await sendMsg(chatId, '💬 Думаю, ищу по базе…', { ...extra, reply_to_message_id: message.message_id });
+  const placeholderId = placeholder?.result?.message_id;
+
+  const result = await runChatFn([...msgs, { role: 'user', content: userText }], `tg:${userId}`, { lastShown: fresh ? [] : lastShown });
+
+  let html;
+  let assistantMemo;
+  let nextLastShown = fresh ? [] : lastShown;
+  let nextExtraPool = fresh ? [] : extraPool;
+
+  if (!result.ok) {
+    const detailNums = !fresh ? parseShownDetailNumbers(userText) : [];
+    const matchedShown = detailNums.length ? lastShown.filter((it) => detailNums.includes(it.num)) : [];
+    if (matchedShown.length > 0) {
+      html = formatShownItemDetails(matchedShown);
+      assistantMemo = `Детали вариантов: ${matchedShown.map((m) => `#${m.num}`).join(', ')}`;
+    } else {
+      // Надёжный fallback: при сбое/429/отсутствии LLM-ключа ищем локальным движком
+      const searchRes = await twoTierSearchFn(localFilters);
+      html = formatLocalSearchResponse(searchRes, { filters: localFilters, assumedUsd });
+      const shownCombined = [...(searchRes.exact || []), ...(searchRes.fallback || [])];
+      if (shownCombined.length > 0) {
+        nextLastShown = shownCombined.map((it, i) => toShownItem(it, i + 1));
+        nextExtraPool = (searchRes.extraPool || []).map((it, i) => toShownItem(it, nextLastShown.length + i + 1));
+      }
+      assistantMemo = `Локальный подбор по фильтрам: ${JSON.stringify(localFilters)}`;
+    }
+  } else {
+    html = formatAnswer(result.replyRaw, result.cards, msgs.length === 0);
+    if (assumedUsd && !/валюту не указа/i.test(html)) {
+      const note = '\n\n<i>ℹ️ Валюту не указали — ищу в $ (для сумов допишите «млн»).</i>';
+      if (html.length + note.length <= MAX_TG_CHARS) html += note;
+    }
+    if (result.cards?.length > 0) {
+      nextLastShown = result.cards.map((it, i) => toShownItem(it, i + 1));
+      nextExtraPool = (result.extraPool || []).map((it, i) => toShownItem(it, nextLastShown.length + i + 1));
+    }
+    const shown = result.cards.length ? `\n[показаны id: ${result.cards.map((c) => c.id).join(',')}]` : '';
+    assistantMemo = result.reply.slice(0, 1500) + shown;
+  }
+
   let botMsgId = placeholderId;
   if (placeholderId) {
-    const edited = await editMessageText(chatId, placeholderId, html);
+    const edited = await editMsg(chatId, placeholderId, html);
     if (edited && edited.ok === false) botMsgId = null;
   }
   if (!botMsgId) {
-    const sent = await sendMessage(chatId, html, extra);
+    const sent = await sendMsg(chatId, html, extra);
     botMsgId = sent?.result?.message_id;
   }
 
-  // В историю кладём и id показанных объявлений: тогда «покажи ещё» не повторит те же варианты
-  const shown = result.cards.length ? `\n[показаны id: ${result.cards.map((c) => c.id).join(',')}]` : '';
-  const nextMsgs = [...msgs, { role: 'user', content: userText }, { role: 'assistant', content: result.reply.slice(0, 1500) + shown }].slice(-KEEP_MSGS);
-  await saveChat(chatId, userId, {
+  const nextMsgs = [...msgs, { role: 'user', content: userText }, { role: 'assistant', content: assistantMemo }].slice(-KEEP_MSGS);
+  await saveChatFn(chatId, userId, {
     msgs: nextMsgs,
-    botMsgIds: [...(fresh ? [] : cur.botMsgIds || []), botMsgId].filter(Boolean).slice(-8),
+    botMsgIds: [...(fresh ? [] : cur.botMsgIds || []), placeholderId, botMsgId].filter(Boolean).slice(-12),
+    lastFilters: localFilters,
+    lastShown: nextLastShown,
+    extraPool: nextExtraPool,
     day,
     count: count + 1,
     ts: Date.now(),
   });
+  return { ok: true, html, botMsgId };
 }
