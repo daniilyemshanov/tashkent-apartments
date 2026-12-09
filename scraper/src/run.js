@@ -663,8 +663,11 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
       lat: item.geo_coords?.lat ?? null,
       lng: item.geo_coords?.lng ?? null,
     });
-    if (regionInfo.isRegionOnly && process.env.ALLOW_TASHKENT_REGION !== 'true') {
-      console.log(`⏭️ [${sourceName}] пропуск объекта из Ташкентской области: ${item.title}`);
+    if ((details?.isOutsideTashkent || regionInfo.isRegionOnly) && process.env.ALLOW_TASHKENT_REGION !== 'true') {
+      const reason = details?.isOutsideTashkent
+        ? `за пределами границ Ташкента (координаты ${details.coords?.lat}, ${details.coords?.lng})`
+        : 'из Ташкентской области';
+      console.log(`⏭️ [${sourceName}] пропуск объекта ${reason}: ${item.title}`);
       continue;
     }
     let district = regionInfo.isRegionOnly

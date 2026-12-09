@@ -3,6 +3,7 @@ import * as cheerio from 'cheerio';
 import { getWithRetry } from '../http.js';
 import { detectMarketSegment } from '../marketSegment.js';
 import { normalizeDistrict } from '../districts.js';
+import { isBareCityOrCountry, pointInTashkentPolygons } from '../districtDetector.js';
 
 // Тот же паттерн, что и в olx.js (AGENT_NAME_HINT_RE) — вынесен сюда
 // отдельной константой, т.к. между scraper-модулями нет общего файла
@@ -351,8 +352,7 @@ function isValidUzbekistanCoords(lat, lng) {
 }
 
 function isCityOnlyAddress(address) {
-  const cleaned = String(address || '').replace(/\s+/g, ' ').trim();
-  return !cleaned || /^(?:узбекистан\s*,\s*)?ташкент$/i.test(cleaned);
+  return isBareCityOrCountry(address);
 }
 
 /**
@@ -395,6 +395,21 @@ export function extractRealtingLocation($, html = '') {
       const lng = Number(ldMatch[2]);
       if (isValidUzbekistanCoords(lat, lng)) coords = { lat, lng };
     }
+  }
+
+  if (!coords) {
+    const latLonMatch = String(html || '').match(/"lat"\s*:\s*"?(-?\d+(?:\.\d+)?)"?\s*,\s*"(?:lon|lng)"\s*:\s*"?(-?\d+(?:\.\d+)?)"?/);
+    if (latLonMatch) {
+      const lat = Number(latLonMatch[1]);
+      const lng = Number(latLonMatch[2]);
+      if (isValidUzbekistanCoords(lat, lng)) coords = { lat, lng };
+    }
+  }
+
+  if (!coords) {
+    const dataLat = Number($('[data-lat]').first().attr('data-lat'));
+    const dataLng = Number($('[data-lng], [data-lon]').first().attr('data-lng') ?? $('[data-lon]').first().attr('data-lon'));
+    if (isValidUzbekistanCoords(dataLat, dataLng)) coords = { lat: dataLat, lng: dataLng };
   }
 
   const mapAddress =
@@ -440,7 +455,22 @@ export function extractRealtingLocation($, html = '') {
       zoom,
       mapAddress,
       isCityPlaceholder: true,
+      isOutsideTashkent: false,
       locationDistrict,
+      metros: [],
+      nearestMetro: null,
+      address: '',
+    };
+  }
+
+  if (coords && !pointInTashkentPolygons(coords.lat, coords.lng)) {
+    return {
+      coords,
+      zoom,
+      mapAddress,
+      isCityPlaceholder: false,
+      isOutsideTashkent: true,
+      locationDistrict: null,
       metros: [],
       nearestMetro: null,
       address: '',
@@ -457,6 +487,7 @@ export function extractRealtingLocation($, html = '') {
     zoom,
     mapAddress,
     isCityPlaceholder: false,
+    isOutsideTashkent: false,
     locationDistrict,
     metros,
     nearestMetro,
@@ -610,6 +641,7 @@ export async function fetchRealtingDetails(url) {
     imageUrl,
     imageUrls,
     coords: location.coords,
+    isOutsideTashkent: location.isOutsideTashkent,
     address: location.address,
     metros: location.metros,
     paramsText,

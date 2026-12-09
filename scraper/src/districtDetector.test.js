@@ -469,3 +469,27 @@ test('tashkentAliases & gazetteer resolve classic names, infer district, block f
   const elapsedMs = performance.now() - t0;
   assert.ok(elapsedMs < 500, `Expected < 500ms for 100 listings, got ${elapsedMs.toFixed(1)}ms`);
 });
+
+test('forbids geocoding, landmark matching, and metro distance for bare "Ташкент, Узбекистан"', async () => {
+  clearYandexGeocodeCache();
+
+  const bareListing = {
+    title: 'Коммерческое помещение 95 м² в Ташкент, Узбекистан',
+    address: 'Узбекистан, Ташкент',
+    description: 'Сдаётся помещение без уточнения улицы.',
+  };
+
+  assert.equal(resolvePreciseCoords(bareListing), null);
+  assert.equal(extractGeocodeQuery(bareListing), null);
+
+  let yandexCalled = false;
+  const failIfCalledFetch = async () => {
+    yandexCalled = true;
+    throw new Error('Yandex Geocoder should not be called for bare city/country');
+  };
+
+  assert.equal(await geocodeWithYandex('Ташкент, Узбекистан', { apiKey: 'test-key', fetchImpl: failIfCalledFetch }), null);
+  assert.equal(await geocodeWithYandex('Узбекистан', { apiKey: 'test-key', fetchImpl: failIfCalledFetch }), null);
+  assert.equal(await resolvePreciseCoordsAsync(bareListing, { apiKey: 'test-key', fetchImpl: failIfCalledFetch }), null);
+  assert.equal(yandexCalled, false);
+});

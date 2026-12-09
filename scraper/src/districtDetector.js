@@ -612,7 +612,7 @@ export const TASHKENT_METRO_STATIONS = [
   { name: 'Чорсу', lat: 41.3266, lng: 69.2348, aliases: ['чорсу', 'chorsu'] },
   { name: 'Гафур Гулям', lat: 41.3237, lng: 69.2471, aliases: ['гафур гулям', 'гафура гуляма', 'gafur gulom'] },
   { name: 'Алишер Навои', lat: 41.3189, lng: 69.2546, aliases: ['алишер навои', 'алишера навои', 'alisher navoiy'] },
-  { name: 'Узбекистанская', lat: 41.3095, lng: 69.2602, aliases: ['узбекистанская', 'узбекская', 'ozbekiston'] },
+  { name: 'Узбекистанская', lat: 41.3095, lng: 69.2602, aliases: ['узбекистанская', 'узбекская', 'ozbekiston metro', 'ozbekiston bekati'] },
   { name: 'Космонавтов', lat: 41.3036, lng: 69.2654, aliases: ['космонавтов', 'космонавтлар', 'kosmonavtlar'] },
   { name: 'Ойбек', lat: 41.2981, lng: 69.2772, aliases: ['ойбек', 'айбек', 'oybek'] },
   { name: 'Ташкент', lat: 41.2923, lng: 69.2869, aliases: ['метро ташкент', 'м ташкент', 'северный вокзал'] },
@@ -880,6 +880,24 @@ const STREET_CONTEXT_RE =
 const TYPE_PRIORITY = { zhk: 0, area: 1, poi: 2, street: 3 };
 const UZ_CASE_TAIL_RE = /(?:dagi|larda|lardan|larga|ning|dan|tan|lar|lik|da|ga|ka|qa|ni|li)$/;
 
+const BARE_CITY_COUNTRY_WORD_SET = new Set([
+  'узбекистан', 'uzbekistan', 'ozbekiston', 'республика', 'respublika', 'respublikasi',
+  'ташкент', 'тошкент', 'tashkent', 'toshkent',
+  'г', 'город', 'gorod', 'shahri', 'shahar',
+]);
+
+/**
+ * Возвращает true, если строка состоит исключительно из голого названия города/страны
+ * («Ташкент», «Узбекистан», «Ташкент, Узбекистан», «г. Ташкент» и т.п.) без района,
+ * улицы, ЖК или ориентира.
+ */
+export function isBareCityOrCountry(str) {
+  const norm = normalizeUzGeoText(str);
+  if (!norm) return true;
+  const words = norm.split(' ').filter(Boolean);
+  return words.length > 0 && words.every((w) => BARE_CITY_COUNTRY_WORD_SET.has(w));
+}
+
 const GAZETTEER_INDEX = new Map();
 let GAZETTEER_MAX_WORDS = 4;
 
@@ -888,7 +906,7 @@ function indexGazetteerEntries(entries, sourceRank) {
     const phrases = [entry.n, ...(entry.a || [])];
     for (const p of phrases) {
       const norm = normalizeUzGeoText(p);
-      if (!norm) continue;
+      if (!norm || isBareCityOrCountry(norm)) continue;
       const words = norm.split(' ').filter(Boolean);
       if (words.length === 0 || words.length > 6) continue;
       if (words.length > GAZETTEER_MAX_WORDS) GAZETTEER_MAX_WORDS = words.length;
@@ -974,10 +992,7 @@ export function resolvePreciseCoords(listing = {}) {
   if (
     Number.isFinite(nLat) &&
     Number.isFinite(nLng) &&
-    nLat >= 41.15 &&
-    nLat <= 41.45 &&
-    nLng >= 69.1 &&
-    nLng <= 69.45
+    (pointInTashkentPolygons(nLat, nLng) || (nLat >= 41.15 && nLat <= 41.45 && nLng >= 69.1 && nLng <= 69.45))
   ) {
     return { lat: nLat, lng: nLng, precision: 'exact', matchedLabel: null };
   }
@@ -1042,7 +1057,7 @@ export async function geocodeWithYandex(
   { apiKey = process.env.YANDEX_GEOCODER_API_KEY, fetchImpl = fetch, cacheGet = null, cacheSet = null } = {}
 ) {
   const cleanQuery = String(query || '').replace(/\s+/g, ' ').trim();
-  if (!apiKey || cleanQuery.length < 3) return null;
+  if (!apiKey || cleanQuery.length < 3 || isBareCityOrCountry(cleanQuery)) return null;
 
   const cacheKey = normalizeUzGeoText(cleanQuery);
   if (!cacheKey) return null;
@@ -1127,8 +1142,9 @@ export async function geocodeWithYandex(
  * Достаёт из объявления короткий запрос (адрес, ЖК, улицу, ориентир, махаллю) для Яндекс Геокодера.
  */
 export function extractGeocodeQuery(listing = {}) {
-  if (listing.address && String(listing.address).trim().length >= 4) {
-    return String(listing.address).trim().slice(0, 80);
+  const addr = String(listing.address || '').trim();
+  if (addr.length >= 4 && !isBareCityOrCountry(addr)) {
+    return addr.slice(0, 80);
   }
   const text = `${listing.title || ''}\n${stripProximityPhrases(listing.description || listing.raw_text || '')}`;
   const zhk = text.match(/(?<![\p{L}\p{N}])(?:ЖК|JK)(?![\p{L}\p{N}])\s+[«"']?([A-Za-zА-Яа-яёЁ0-9\s'-]{3,35})/iu);
@@ -1142,7 +1158,7 @@ export function extractGeocodeQuery(listing = {}) {
 
   const rawCombined = `${listing.title || ''}\n${listing.description || listing.raw_text || ''}`;
   const street = rawCombined.match(/(?<![\p{L}\p{N}])(?:ориентир|ор-р|mo['’`ʻ]?ljal|рядом\s+с|ул\.?|улица|проспект|пр-т|кўчаси|kochasi|махалля|mahalla)(?![\p{L}\p{N}])\s*[:\-–]?\s*([A-Za-zА-Яа-яёЁ0-9\s'-]{3,45})/iu);
-  if (street) return street[1].trim();
+  if (street && !isBareCityOrCountry(street[1])) return street[1].trim();
 
   return null;
 }

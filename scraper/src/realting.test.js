@@ -190,3 +190,56 @@ test('extractRealtingPrice prefers total price over per-sqm and parsePrice scale
   assert.equal(perSqmRaw, '$1 000/м²');
   assert.deepEqual(parsePrice(perSqmRaw), { value: 1000, currency: 'USD', perUnit: 'sqm' });
 });
+
+test('extractRealtingLocation rejects Yangiyul coords outside Tashkent polygons and keeps real Tashkent coords without text override', async () => {
+  const { resolvePreciseCoordsAsync } = await import('./districtDetector.js');
+  const { buildPostCaption } = await import('./postFormat.js');
+
+  const yangiyulHtml = `
+    <html>
+      <head>
+        <script>var LOCATION_YANDEX_MAP={"center":[69.0500,41.1167],"zoom":14};</script>
+      </head>
+      <body>
+        <div id="blockAddress">
+          <ul>
+            <li><div class="lh-small"><div>Страна</div><div>Узбекистан</div></div></li>
+            <li><div class="lh-small"><div>Город</div><div>Ташкент</div></div></li>
+          </ul>
+        </div>
+        <div id="blockMap">
+          <div class="address mb-sm">Узбекистан, Ташкент</div>
+        </div>
+      </body>
+    </html>
+  `;
+  const $yangiyul = cheerio.load(yangiyulHtml);
+  const yangiyulLoc = extractRealtingLocation($yangiyul, yangiyulHtml);
+  assert.equal(yangiyulLoc.isOutsideTashkent, true);
+  assert.equal(yangiyulLoc.locationDistrict, null);
+  assert.deepEqual(yangiyulLoc.metros, []);
+  assert.equal(yangiyulLoc.address, '');
+
+  // Реальные координаты внутри Ташкента не перезаписываются текстовым геокодингом
+  const realCoordsRes = await resolvePreciseCoordsAsync({
+    title: 'Квартира 3 комнаты в Ташкент, Узбекистан',
+    address: 'Узбекистан, Ташкент',
+    geo_coords: { lat: 41.3121, lng: 69.2825 },
+  });
+  assert.deepEqual(realCoordsRes, {
+    lat: 41.3121,
+    lng: 69.2825,
+    precision: 'exact',
+    matchedLabel: null,
+  });
+
+  // Пост с голым «Ташкент, Узбекистан» не получает метро Пахтакор и карту по ориентиру
+  const caption = buildPostCaption({
+    title: 'Коммерческое помещение 95 м² в Ташкент, Узбекистан',
+    price: '$500',
+    deal_type: 'rent',
+    property_type: 'commercial',
+  });
+  assert.doesNotMatch(caption, /Пахтакор/);
+  assert.doesNotMatch(caption, /до м\./);
+});
