@@ -25,7 +25,48 @@ const adminChatId = (process.env.TELEGRAM_ADMIN_CHAT_ID || '').trim();
 let bot = null;
 if (token) {
   // polling: false — боту не нужно ничего "слушать", он только отправляет
-  bot = new TelegramBot(token, { polling: false });
+  bot = new TelegramBot(token, {
+    polling: false,
+    request: { timeout: Number(process.env.TELEGRAM_API_TIMEOUT_MS) || 15000 },
+  });
+}
+
+export function stripHtmlToPlainText(html) {
+  return String(html || '')
+    .replace(/<a\s+href="([^"]+)"[^>]*>([^<]*)<\/a>/gi, '$2 ($1)')
+    .replace(/<\/?(?:b|i|blockquote)(?:\s+[^>]*)?>/gi, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+    .trim();
+}
+
+export function isHtmlParseError(err) {
+  return /can't parse entities|parse_mode|find end of the entity/i.test(String(err?.message || ''));
+}
+
+export function isReplyTargetError(err) {
+  return /message to be replied not found|replied message not found|reply_to_message_id/i.test(String(err?.message || ''));
+}
+
+export async function withTelegramRetry(fn, maxAttempts = 3, sleepFn = (ms) => new Promise((r) => setTimeout(r, ms))) {
+  let lastErr;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const status = err?.response?.statusCode ?? err?.response?.status;
+      const is429 = status === 429 || /\b429\b|Too Many Requests/i.test(String(err?.message || ''));
+      if (!is429 || attempt >= maxAttempts) throw err;
+      const retryAfterSec = Number(err?.response?.body?.parameters?.retry_after) || 5;
+      const waitMs = Math.min((retryAfterSec + 1) * 1000, 35000);
+      console.warn(`[telegram] 429 Too Many Requests — жду ${waitMs}мс (попытка ${attempt}/${maxAttempts})`);
+      await sleepFn(waitMs);
+    }
+  }
+  throw lastErr;
 }
 
 /**
@@ -229,52 +270,104 @@ async function sendListingCard(targetChatId, listing, { message, buttons }, extr
  * Кнопки к альбому прикрепить нельзя (ограничение Telegram), поэтому
  * после него идёт сообщение-карта района с кнопками.
  */
-async function sendListingPost(targetChatId, listing, extraOpts, buttons) {
+export async function sendListingPost(targetChatId, listing, extraOpts, buttons, botImpl = bot) {
   const caption = buildPostCaption(listing);
+  const plainCaption = trimToCaption(stripHtmlToPlainText(caption));
   const photos = await cleanPhotos(collectPhotos(listing)); // OLX: срезан водяной знак
   const albumIds = [];
   let sentAsPhoto = false;
 
   if (photos.length >= 2) {
     try {
-      const sentList = await bot.sendMediaGroup(
-        targetChatId,
-        photos.map((url, i) => ({
-          type: 'photo',
-          media: url,
-          fileOptions: JPG,
-          ...(i === 0 ? { caption, parse_mode: 'HTML' } : {}),
-        })),
-        extraOpts
+      const sentList = await withTelegramRetry(() =>
+        botImpl.sendMediaGroup(
+          targetChatId,
+          photos.map((url, i) => ({
+            type: 'photo',
+            media: url,
+            fileOptions: JPG,
+            ...(i === 0 ? { caption, parse_mode: 'HTML' } : {}),
+          })),
+          extraOpts
+        )
       );
       sentList.forEach((m) => albumIds.push(m.message_id));
       sentAsPhoto = true;
     } catch (err) {
-      // Одна нерабочая ссылка роняет весь альбом — пробуем по одному фото.
-      console.warn(`[sendListingPost] Альбом не отправился (${photos.length} фото) для "${listing.title}":`, err.message);
+      if (isHtmlParseError(err)) {
+        try {
+          const sentList = await withTelegramRetry(() =>
+            botImpl.sendMediaGroup(
+              targetChatId,
+              photos.map((url, i) => ({
+                type: 'photo',
+                media: url,
+                fileOptions: JPG,
+                ...(i === 0 ? { caption: plainCaption } : {}),
+              })),
+              extraOpts
+            )
+          );
+          sentList.forEach((m) => albumIds.push(m.message_id));
+          sentAsPhoto = true;
+        } catch (plainErr) {
+          console.warn(`[sendListingPost] Альбом (plain fallback) не отправился:`, plainErr.message);
+        }
+      } else {
+        // Одна нерабочая ссылка роняет весь альбом — пробуем по одному фото.
+        console.warn(`[sendListingPost] Альбом не отправился (${photos.length} фото) для "${listing.title}":`, err.message);
+      }
     }
   }
 
   if (!albumIds.length) {
     for (const url of photos.slice(0, 3)) {
       try {
-        const sent = await bot.sendPhoto(targetChatId, url, { caption, parse_mode: 'HTML', ...extraOpts }, JPG);
+        const sent = await withTelegramRetry(() =>
+          botImpl.sendPhoto(targetChatId, url, { caption, parse_mode: 'HTML', ...extraOpts }, JPG)
+        );
         albumIds.push(sent.message_id);
         sentAsPhoto = true;
         break;
       } catch (err) {
-        console.warn(`[sendListingPost] Фото не отправилось (${typeof url === 'string' ? url : 'buffer'}):`, err.message);
+        if (isHtmlParseError(err)) {
+          try {
+            const sent = await withTelegramRetry(() =>
+              botImpl.sendPhoto(targetChatId, url, { caption: plainCaption, ...extraOpts }, JPG)
+            );
+            albumIds.push(sent.message_id);
+            sentAsPhoto = true;
+            break;
+          } catch (plainErr) {
+            console.warn(`[sendListingPost] Фото (plain fallback) не отправилось:`, plainErr.message);
+          }
+        } else {
+          console.warn(`[sendListingPost] Фото не отправилось (${typeof url === 'string' ? url : 'buffer'}):`, err.message);
+        }
       }
     }
   }
 
   if (!albumIds.length) {
-    const sent = await bot.sendMessage(targetChatId, caption, {
-      parse_mode: 'HTML',
-      disable_web_page_preview: true,
-      ...extraOpts,
-    });
-    albumIds.push(sent.message_id);
+    try {
+      const sent = await withTelegramRetry(() =>
+        botImpl.sendMessage(targetChatId, caption, {
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+          ...extraOpts,
+        })
+      );
+      albumIds.push(sent.message_id);
+    } catch (err) {
+      if (!isHtmlParseError(err)) throw err;
+      const sent = await withTelegramRetry(() =>
+        botImpl.sendMessage(targetChatId, plainCaption, {
+          disable_web_page_preview: true,
+          ...extraOpts,
+        })
+      );
+      albumIds.push(sent.message_id);
+    }
   }
 
   // Под постом — сообщение с картой района и кнопками. К самому
@@ -303,13 +396,15 @@ async function sendListingPost(targetChatId, listing, extraOpts, buttons) {
       venueAddress = `ориентир: ${resolved.matchedLabel} (примерно)`;
     }
     try {
-      control = await bot.sendVenue(
-        targetChatId,
-        coords[0],
-        coords[1],
-        venueTitle,
-        venueAddress,
-        { reply_markup: markup, ...extraOpts }
+      control = await withTelegramRetry(() =>
+        botImpl.sendVenue(
+          targetChatId,
+          coords[0],
+          coords[1],
+          venueTitle,
+          venueAddress,
+          { reply_markup: markup, ...extraOpts }
+        )
       );
     } catch (err) {
       console.warn(`[sendListingPost] Карта не отправилась для "${listing.title}":`, err.message);
@@ -317,10 +412,12 @@ async function sendListingPost(targetChatId, listing, extraOpts, buttons) {
   }
   if (!control) {
     try {
-      control = await bot.sendMessage(targetChatId, `📍 ${listing.district || 'Район не указан'}`, {
-        reply_markup: markup,
-        ...extraOpts,
-      });
+      control = await withTelegramRetry(() =>
+        botImpl.sendMessage(targetChatId, `📍 ${listing.district || 'Район не указан'}`, {
+          reply_markup: markup,
+          ...extraOpts,
+        })
+      );
     } catch (err) {
       console.warn(`[sendListingPost] Сообщение с кнопками не отправилось:`, err.message);
     }
@@ -414,9 +511,23 @@ export async function notifyToTopicGroup(listing) {
   }
 
   try {
-    const sent = await sendListingCard(targetChatId, listing, payload, {
-      ...(messageThreadId ? { message_thread_id: messageThreadId } : {}),
-    });
+    const threadOpts = messageThreadId ? { message_thread_id: messageThreadId } : {};
+    const replyOpts =
+      listing.reply_to_message_id &&
+      (!listing.reply_to_chat_id || String(listing.reply_to_chat_id) === String(targetChatId))
+        ? { reply_to_message_id: Number(listing.reply_to_message_id) }
+        : {};
+    let sent;
+    try {
+      sent = await sendListingCard(targetChatId, listing, payload, {
+        ...threadOpts,
+        ...replyOpts,
+      });
+    } catch (replyErr) {
+      if (!replyOpts.reply_to_message_id || !isReplyTargetError(replyErr)) throw replyErr;
+      console.warn(`[notifyToTopicGroup] исходное сообщение для reply не найдено — отправляю обычным постом`);
+      sent = await sendListingCard(targetChatId, listing, payload, threadOpts);
+    }
     return {
       chatId: String(sent.message.chat.id),
       messageId: sent.message.message_id,
@@ -508,12 +619,21 @@ export async function editNotifiedMessageText(listing) {
   const looksLikePhotoMessage = (err) => /no text in the message|message can't be edited|there is no caption/i.test(err.message);
 
   const editOpts = POST_STYLE ? { ...target, parse_mode: 'HTML' } : target;
+  const plainMessage = POST_STYLE ? trimToCaption(stripHtmlToPlainText(message)) : message;
 
   try {
-    await bot.editMessageText(message, editOpts);
+    await withTelegramRetry(() => bot.editMessageText(message, editOpts));
     return true;
   } catch (err) {
     if (isNotModified(err)) return true;
+    if (POST_STYLE && isHtmlParseError(err)) {
+      try {
+        await withTelegramRetry(() => bot.editMessageText(plainMessage, target));
+        return true;
+      } catch (plainErr) {
+        if (isNotModified(plainErr)) return true;
+      }
+    }
     if (!looksLikePhotoMessage(err)) {
       console.error(`Не удалось отредактировать сообщение ${listing.telegram_message_id} в чате ${listing.telegram_chat_id}:`, err.message);
       return false;
@@ -521,9 +641,17 @@ export async function editNotifiedMessageText(listing) {
   }
 
   try {
-    await bot.editMessageCaption(POST_STYLE ? message : trimToCaption(message), editOpts);
+    await withTelegramRetry(() => bot.editMessageCaption(POST_STYLE ? message : trimToCaption(message), editOpts));
     return true;
   } catch (err) {
+    if (POST_STYLE && isHtmlParseError(err)) {
+      try {
+        await withTelegramRetry(() => bot.editMessageCaption(plainMessage, target));
+        return true;
+      } catch (plainErr) {
+        if (isNotModified(plainErr)) return true;
+      }
+    }
     if (isNotModified(err)) return true;
     console.error(`Не удалось отредактировать caption сообщения ${listing.telegram_message_id} в чате ${listing.telegram_chat_id}:`, err.message);
     return false;

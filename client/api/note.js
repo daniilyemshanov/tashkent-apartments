@@ -1,5 +1,6 @@
 import { supabase } from './_supabase.js';
 import { requireAuth } from './_auth.js';
+import { syncListingToTelegram } from './_telegramSync.js';
 
 // Раньше заметку можно было оставить только ответом на сообщение бота
 // в Telegram (tryHandleNoteReply в telegram-webhook.js). Теперь то же
@@ -36,5 +37,6 @@ export default async function handler(req, res) {
     return;
   }
 
+  await syncListingToTelegram(data);
   res.status(200).json(data);
 }

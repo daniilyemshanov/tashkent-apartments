@@ -12,6 +12,7 @@ import {
   extractLandmarkHint,
   translateUzDescription,
   collectPhotos,
+  computeMarketDealBadge,
 } from './postFormat.js';
 
 test('parseRooms and parseArea handle RU and UZ formats', () => {
@@ -243,4 +244,74 @@ test('collectPhotos deduplicates OLX resize and query variants keeping highest r
   assert.equal(photos.length, 2);
   assert.ok(photos[0].includes('abc123'));
   assert.ok(photos[1].includes('def456'));
+});
+
+test('computeMarketDealBadge enforces 10-30% corridor, >= 10 analogs, and blocks shell/incomplete markers', async () => {
+  process.env.SUPABASE_URL ||= 'https://example.supabase.co';
+  process.env.SUPABASE_SERVICE_KEY ||= 'test-service-key';
+  const { computeMedian } = await import('./db.js');
+  assert.equal(computeMedian([1000, 1500, 2000]), 1500);
+  assert.equal(computeMedian([1000, 1400, 1600, 2000]), 1500);
+
+  const base = {
+    deal_type: 'sale',
+    property_type: 'apartment',
+    rooms: 2,
+    area: 60,
+    price_value: 72000, // $1200/m2
+    price_currency: 'USD',
+    title: '2-комн квартира с евроремонтом',
+    raw_text: 'С мебелью и техникой',
+  };
+
+  // 20% ниже медианы ($1500 -> $1200), 12 аналогов -> показываем
+  const ok = computeMarketDealBadge(base, { medianUsd: 1500, count: 12 });
+  assert.deepEqual(ok, { discountPct: 20, medianUsd: 1500, count: 12 });
+
+  // < 10 аналогов -> null
+  assert.equal(computeMarketDealBadge(base, { medianUsd: 1500, count: 9 }), null);
+
+  // скидка > 30% ($2000 -> $1200 = 40%) -> null
+  assert.equal(computeMarketDealBadge(base, { medianUsd: 2000, count: 15 }), null);
+
+  // скидка < 10% ($1300 -> $1200 = 8%) -> null
+  assert.equal(computeMarketDealBadge(base, { medianUsd: 1300, count: 15 }), null);
+
+  // маркеры "коробка" / "первоначальный взнос" -> null
+  assert.equal(computeMarketDealBadge({ ...base, raw_text: 'Состояние коробка' }, { medianUsd: 1500, count: 15 }), null);
+  assert.equal(computeMarketDealBadge({ ...base, title: 'Первоначальный взнос 2-комн' }, { medianUsd: 1500, count: 15 }), null);
+});
+
+test('buildPostCaption renders price drop banner only for <= -3% and renders market deal badge', () => {
+  const dropped = buildPostCaption({
+    source: 'olx',
+    deal_type: 'sale',
+    property_type: 'apartment',
+    rooms: 2,
+    area: 60,
+    price_value: 72000,
+    price_currency: 'USD',
+    district: 'Юнусабадский',
+    last_price_change_pct: -10,
+    previous_price_usd: 80000,
+    market_median_info: { medianUsd: 1500, count: 14 },
+    url: 'https://olx.uz/d/1.html',
+  });
+  assert.ok(dropped.startsWith('📉 <b>Цена снижена на 10%</b> (было $80 000)'));
+  assert.ok(dropped.includes('🔥 <b>Ниже рынка на 20%</b> (медиана $1 500/м²)'));
+
+  // Колебания курса < 3% (-2%) не должны показывать "Цена снижена"
+  const minor = buildPostCaption({
+    source: 'olx',
+    deal_type: 'sale',
+    property_type: 'apartment',
+    rooms: 2,
+    area: 60,
+    price_value: 78400,
+    price_currency: 'USD',
+    last_price_change_pct: -2,
+    previous_price_usd: 80000,
+    url: 'https://olx.uz/d/2.html',
+  });
+  assert.ok(!minor.includes('Цена снижена'));
 });

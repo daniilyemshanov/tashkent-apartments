@@ -171,6 +171,9 @@ export async function fetchJoymeeListings(dealType = 'rent', propertyType = 'apa
   const items = data?.results || data?.data || data?.items || (Array.isArray(data) ? data : []);
 
   console.log(`[joymee-${propertyType}-${dealType}] получено ${items.length} объявлений от API (total_count=${data?.total_count ?? '?'}, filtered_count=${data?.filtered_count ?? '?'})`);
+  if (items.length === 0) {
+    throw new Error(`0 сырых карточек от API Joymee (${propertyType}-${dealType}) — возможна блокировка или смена API`);
+  }
   if (items[0]) {
     console.log(`[joymee-${propertyType}-${dealType}] пример сырого объявления:`, JSON.stringify(items[0]).slice(0, 1200));
   }

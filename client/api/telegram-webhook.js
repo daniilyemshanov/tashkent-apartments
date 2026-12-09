@@ -69,7 +69,7 @@ function collectAllowedChatIds() {
 }
 const ALLOWED_CHAT_IDS = collectAllowedChatIds();
 
-const EXCHANGE_RATE_USD_UZS = Number(process.env.EXCHANGE_RATE_USD_UZS) || 11990;
+const EXCHANGE_RATE_USD_UZS = Number(process.env.EXCHANGE_RATE_USD_UZS) || 12700;
 const RESULTS_PAGE_SIZE = 5;
 const SEARCH_WINDOW_DAYS = 14; // не тащим совсем старые объявления в поиск
 

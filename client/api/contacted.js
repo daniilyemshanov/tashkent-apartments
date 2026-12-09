@@ -1,5 +1,6 @@
 import { supabase } from './_supabase.js';
 import { requireAuth } from './_auth.js';
+import { syncListingToTelegram } from './_telegramSync.js';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -36,5 +37,6 @@ export default async function handler(req, res) {
     return;
   }
 
+  await syncListingToTelegram(data);
   res.status(200).json(data);
 }

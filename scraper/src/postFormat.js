@@ -677,6 +677,43 @@ function fitHtmlBlockquoteDescription(rawDesc, budget) {
   return `${openTag}${escaped}${closeTag}`;
 }
 
+const INCOMPLETE_DEAL_MARKERS_RE =
+  /(?:коробк|чернов|котлован|первоначальн|рассрочк|доля|без\s+ремонта|karobka|qora\s*suvoq)/i;
+
+/**
+ * Вычисляет бейдж выгоды $/м² строго для продажи квартир при >= 10 аналогах,
+ * без маркеров голых стен/неполной суммы, и строго в коридоре 10%–30% ниже медианы.
+ */
+export function computeMarketDealBadge(listing, medianInfo) {
+  if (!listing || listing.deal_type !== 'sale' || listing.property_type !== 'apartment') return null;
+  if (!medianInfo || !(medianInfo.count >= 10) || !(medianInfo.medianUsd > 0)) return null;
+
+  const text = `${listing.title || ''}\n${listing.raw_text || ''}\n${listing.params_text || ''}`;
+  if (INCOMPLETE_DEAL_MARKERS_RE.test(text)) return null;
+
+  const area = Number(listing.area);
+  const priceVal = Number(listing.price_value);
+  const cur = String(listing.price_currency || '').toUpperCase();
+  if (!Number.isFinite(area) || area < 18 || area > 250) return null;
+  if (!Number.isFinite(priceVal) || priceVal <= 0 || (cur !== 'USD' && cur !== 'UZS')) return null;
+
+  const priceUsd = cur === 'UZS' ? priceVal / EXCHANGE_RATE : priceVal;
+  if (priceUsd < 15000 || priceUsd > 600000) return null;
+
+  const rawSqm = Number(listing.price_per_sqm) || priceVal / area;
+  const perSqmUsd = cur === 'UZS' ? rawSqm / EXCHANGE_RATE : rawSqm;
+  if (!Number.isFinite(perSqmUsd) || perSqmUsd < 500 || perSqmUsd > 4500) return null;
+
+  const discountPct = Math.round(((medianInfo.medianUsd - perSqmUsd) / medianInfo.medianUsd) * 100);
+  if (discountPct < 10 || discountPct > 30) return null;
+
+  return {
+    discountPct,
+    medianUsd: Math.round(medianInfo.medianUsd),
+    count: medianInfo.count,
+  };
+}
+
 export function buildPostCaption(listing) {
   const combinedText = `${listing.title || ''}\n${listing.raw_text || ''}`;
   const fromText = parseFloors(listing.title, listing.raw_text);
@@ -747,7 +784,21 @@ export function buildPostCaption(listing) {
     priceLine = `<b>${escapeHtml(formatPrice(listing))}</b>`;
   }
 
-  const lines = [headerLine, priceLine];
+  const lines = [];
+  const dropPct = Number(listing.last_price_change_pct);
+  const prevUsd = Number(listing.previous_price_usd);
+  if (Number.isFinite(dropPct) && dropPct <= -3 && (Number.isFinite(prevUsd) && prevUsd > 0 || listing.previous_price_text)) {
+    const prevLabel = Number.isFinite(prevUsd) && prevUsd > 0
+      ? `$${spaced(Math.round(prevUsd))}`
+      : String(listing.previous_price_text);
+    lines.push(`📉 <b>Цена снижена на ${Math.abs(Math.round(dropPct))}%</b> (было ${escapeHtml(prevLabel)})`);
+  }
+  lines.push(headerLine, priceLine);
+
+  const dealBadge = listing.market_deal_badge || computeMarketDealBadge(listing, listing.market_median_info);
+  if (dealBadge) {
+    lines.push(`🔥 <b>Ниже рынка на ${dealBadge.discountPct}%</b> (медиана $${spaced(dealBadge.medianUsd)}/м²)`);
+  }
 
   // 3. Локация
   const precise = resolvePreciseCoords(listing);

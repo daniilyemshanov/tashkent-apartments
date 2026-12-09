@@ -36,16 +36,28 @@ function observationToUsd(observation, exchangeRateUsdUzs) {
 }
 
 export function makeEntityKey(listing) {
-  // Приоритет: телефон — единственный признак, который реально
-  // связывает одно и то же объявление между РАЗНЫМИ источниками
-  // (OLX/Uybor/Domtut/Realting) — сам объект недвижимости продают
-  // по одному номеру, а URL у каждого сайта свой. НЕ включает
-  // price_value/price_currency — текущая цена не идентификатор
-  // объекта, объявление остаётся тем же самым объектом и после
-  // изменения цены (иначе ломается история цены и защита от
-  // повторной отправки — см. аудит от 19.08.2026).
+  const roomsNum = Number(listing.rooms);
+  const areaNum = Number(listing.area);
+  const floorNum = Number(listing.floor ?? listing.params_floor);
+  const hasRooms = Number.isFinite(roomsNum) && roomsNum > 0;
+  const hasArea = Number.isFinite(areaNum) && areaNum > 0;
+  const hasFloor = Number.isFinite(floorNum) && floorNum >= 1;
+  const roundedArea = hasArea ? Math.round(areaNum / 2) * 2 : null;
+
   const phone = listing.phone_normalized || listing.phoneNormalized || null;
-  if (phone) return `phone:${phone}`;
+  if (phone) {
+    const parts = [`phone:${phone}`];
+    if (hasRooms) parts.push(`${roomsNum}r`);
+    if (roundedArea) parts.push(`${roundedArea}m`);
+    return parts.join(':');
+  }
+
+  const districtNorm = normalizeText(listing.district);
+  if (districtNorm && hasRooms && roundedArea && hasFloor) {
+    const deal = normalizeText(listing.deal_type || 'any') || 'any';
+    const prop = normalizeText(listing.property_type || 'apartment') || 'apartment';
+    return `geo:${deal}:${prop}:${districtNorm}:${roomsNum}:${roundedArea}:${floorNum}`;
+  }
 
   const url = listing.url ? normalizeText(listing.url) : null;
   if (url) return `url:${url}`;

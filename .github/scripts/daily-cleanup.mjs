@@ -85,6 +85,60 @@ export async function runCleanup({ rpc, live, args, maxRounds = MAX_ROUNDS }) {
   return { rounds, totals, last };
 }
 
+async function fetchDailyDigestStats(baseUrl, key, fetchImpl = fetch) {
+  const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const headers = {
+    apikey: key,
+    authorization: `Bearer ${key}`,
+    accept: 'application/json',
+  };
+  const [recentRes, totalRes] = await Promise.all([
+    fetchImpl(
+      `${baseUrl}/rest/v1/listings?select=source,district,label_kind&created_at=gte.${encodeURIComponent(sinceIso)}&limit=5000`,
+      { headers, signal: AbortSignal.timeout(30000) }
+    ),
+    fetchImpl(`${baseUrl}/rest/v1/listings?select=id&limit=1`, {
+      headers: { ...headers, Prefer: 'count=exact' },
+      signal: AbortSignal.timeout(30000),
+    }),
+  ]);
+  if (!recentRes.ok) throw new Error(`digest recent HTTP ${recentRes.status}`);
+  const recent = await recentRes.json();
+
+  const contentRange = totalRes.headers?.get?.('content-range') || '';
+  const totalMatch = contentRange.match(/\/(\d+)$/);
+  const totalCount = totalMatch ? Number(totalMatch[1]) : null;
+
+  const bySource = { olx: 0, realting: 0, uybor: 0, joymee: 0 };
+  let noDistrict = 0;
+  let agents = 0;
+  for (const r of recent || []) {
+    if (r.source && r.source in bySource) bySource[r.source]++;
+    if (!r.district) noDistrict++;
+    if (r.label_kind === 'agent') agents++;
+  }
+  const total24h = (recent || []).length;
+  const pct = (n) => (total24h > 0 ? Math.round((n / total24h) * 100) : 0);
+
+  return {
+    total24h,
+    bySource,
+    noDistrictPct: pct(noDistrict),
+    agentPct: pct(agents),
+    totalCount,
+  };
+}
+
+function formatDailyDigest(stats, dbMb) {
+  const s = stats.bySource;
+  return (
+    `📊 Суточный дайджест (24ч):\n` +
+    `Новых: ${stats.total24h} (OLX: ${s.olx}, Realting: ${s.realting}, Uybor: ${s.uybor}, Joymee: ${s.joymee})\n` +
+    `Без района (#General): ${stats.noDistrictPct}% · Агенты: ${stats.agentPct}%\n` +
+    `Всего в базе: ${stats.totalCount ?? '?'} записей (${dbMb} МБ)`
+  );
+}
+
 async function main() {
   const baseUrl = process.env.SUPABASE_URL?.replace(/\/+$/, '');
   const key = process.env.SUPABASE_SERVICE_KEY;
@@ -129,6 +183,13 @@ async function main() {
           ? 'Автоочистка включена — если размер продолжает расти, уменьшите KEEP_DAYS.'
           : 'Автоочистка работает в пробном режиме: включите её, задав переменную DAILY_CLEANUP_LIVE=true в GitHub Actions.')
     );
+  }
+
+  try {
+    const stats = await fetchDailyDigestStats(baseUrl, key);
+    await sendTelegramAlert(formatDailyDigest(stats, dbMb));
+  } catch (digestErr) {
+    console.warn('[daily-cleanup] не удалось отправить суточный дайджест:', digestErr?.message || digestErr);
   }
 }
 

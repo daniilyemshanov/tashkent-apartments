@@ -557,9 +557,13 @@ export async function fetchRealtingDetails(url) {
   // карточке списка её нет) — используется как основной сигнал в
   // run.js для isConfirmedOwner/isConfirmedAgent.
   const pageText = $('body').text();
+  const sellerBlockText = $(
+    '.company-info-desc, [class*="seller"], [class*="company-info"], [class*="agent-block"], [class*="owner"]'
+  ).text();
+  const sellerCheckScope = sellerBlockText.trim() ? sellerBlockText : pageText;
   let sellerType = null;
-  if (/Частный продавец/.test(pageText)) sellerType = 'owner';
-  else if (/Агентство/.test(pageText)) sellerType = 'agent';
+  if (/Частный продавец/.test(sellerCheckScope)) sellerType = 'owner';
+  else if (/Агентство/.test(sellerCheckScope)) sellerType = 'agent';
 
   const location = extractRealtingLocation($, html);
   let locationDistrict = location.locationDistrict;

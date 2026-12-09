@@ -28,7 +28,7 @@ export async function getListingsLiteByIds(ids) {
     const chunk = unique.slice(i, i + 100);
     const { data, error } = await supabase
       .from('listings')
-      .select('id, price_value, price_currency, owner_score, price_history_count')
+      .select('id, price_value, price_currency, owner_score, price_history_count, notified, created_at')
       .in('id', chunk);
     if (error) {
       console.error('Supabase (getListingsLiteByIds) ошибка:', error.message);
@@ -48,7 +48,7 @@ export async function getListingById(id) {
   const { data, error } = await supabase
     .from('listings')
     .select(
-      'id, url, title, price, price_value, price_currency, price_per_sqm, district, rooms, area, phone, phone_normalized, seller_name, seller_type, confidence, label_kind, label_text, seller_listings_count, market_segment, owner_score, is_duplicate, duplicate_of_id, duplicate_reason, entity_key, price_history, price_history_count, price_drop_count, price_change_count, last_price_change_pct, last_price_change_at, first_seen_price_value, last_seen_price_value, published_at, notified, created_at'
+      'id, url, title, price, price_value, price_currency, price_per_sqm, district, rooms, area, phone, phone_normalized, seller_name, seller_type, confidence, label_kind, label_text, seller_listings_count, market_segment, owner_score, is_duplicate, duplicate_of_id, duplicate_reason, entity_key, price_history, price_history_count, price_drop_count, price_change_count, last_price_change_pct, last_price_change_at, first_seen_price_value, last_seen_price_value, published_at, notified, telegram_chat_id, telegram_message_id, created_at'
     )
     .eq('id', id)
     .maybeSingle();
@@ -340,7 +340,84 @@ export async function checkAndRecordAlertCooldown(key, cooldownMs, message = '')
       .from('alert_cooldowns')
       .upsert({ key, last_sent_at: new Date().toISOString(), message: String(message).slice(0, 500) });
     return true;
-  } catch {
+  } catch (err) {
+    console.warn('[alert_cooldowns] ошибка проверки:', err?.message || err);
     return true;
   }
+}
+
+let cachedApartmentMedians = null;
+
+export function clearMediansCacheForTest() {
+  cachedApartmentMedians = null;
+}
+
+export function computeMedian(values) {
+  const nums = (values || []).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+  if (nums.length === 0) return null;
+  const mid = Math.floor(nums.length / 2);
+  return nums.length % 2 === 1 ? nums[mid] : (nums[mid - 1] + nums[mid]) / 2;
+}
+
+/**
+ * Кэшированный расчёт медианы $/м² за последние 30 дней для продажи квартир
+ * в разрезе (district, rooms, market_segment), минимум 10 аналогов.
+ * @returns {Promise<Map<string, { medianUsd: number, count: number }>>}
+ */
+export async function getApartmentSaleMedians(exchangeRateUsdUzs = Number(process.env.EXCHANGE_RATE_USD_UZS) || 12700) {
+  if (cachedApartmentMedians) return cachedApartmentMedians;
+
+  const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  const { data, error } = await supabase
+    .from('listings')
+    .select('district, rooms, market_segment, area, price_value, price_currency, price_per_sqm')
+    .eq('deal_type', 'sale')
+    .eq('property_type', 'apartment')
+    .neq('is_duplicate', true)
+    .neq('is_archived', true)
+    .not('district', 'is', null)
+    .not('rooms', 'is', null)
+    .not('market_segment', 'is', null)
+    .gte('area', 18)
+    .lte('area', 250)
+    .gte('created_at', cutoff)
+    .limit(5000);
+
+  const map = new Map();
+  if (error) {
+    console.warn('[db] getApartmentSaleMedians ошибка:', error.message);
+    cachedApartmentMedians = map;
+    return map;
+  }
+
+  const buckets = new Map();
+  for (const r of data || []) {
+    const area = Number(r.area);
+    const val = Number(r.price_value);
+    const cur = String(r.price_currency || '').toUpperCase();
+    if (!area || !val || (cur !== 'USD' && cur !== 'UZS')) continue;
+    const priceUsd = cur === 'UZS' ? val / exchangeRateUsdUzs : val;
+    if (priceUsd < 15000 || priceUsd > 600000) continue;
+    const rawSqm = Number(r.price_per_sqm) || val / area;
+    const perSqmUsd = cur === 'UZS' ? rawSqm / exchangeRateUsdUzs : rawSqm;
+    if (perSqmUsd < 500 || perSqmUsd > 4500) continue;
+
+    const key = `${r.district}|${r.rooms}|${r.market_segment}`;
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+    }
+    list.push(perSqmUsd);
+  }
+
+  for (const [key, list] of buckets.entries()) {
+    if (list.length >= 10) {
+      const medianUsd = computeMedian(list);
+      if (medianUsd) map.set(key, { medianUsd, count: list.length });
+    }
+  }
+
+  cachedApartmentMedians = map;
+  return map;
 }

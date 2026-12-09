@@ -10,7 +10,7 @@ import { fetchDomtutListings, fetchDomtutDetails } from './scrapers/domtut.js';
 // TODO там же.
 import { fetchJoymeeListings, fetchJoymeeDetails } from './scrapers/joymee.js';
 import { classifyListing, labelFor, SELLER_LISTINGS_AGENT_THRESHOLD } from './classify.js';
-import { parseParams } from './postFormat.js';
+import { parseParams, parseFloors } from './postFormat.js';
 import { notifyAlert, notifyToTopicGroup } from './telegram.js';
 import {
   getListingById,
@@ -20,6 +20,7 @@ import {
   markNotified,
   countListingsByPhone,
   countListingsBySellerName,
+  getApartmentSaleMedians,
 } from './db.js';
 import { classifyOlxUncheckedWithFreeAi } from './freeAiClassify.js';
 import { normalizeDistrict } from './districts.js';
@@ -243,15 +244,26 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
       console.warn(`[${sourceLabel}] достигнут лимит времени на источник (${Math.round(MAX_SOURCE_DURATION_MS / 1000)}с) — перехожу к следующему источнику.`);
       break;
     }
+    try {
     const listPrice = parsePrice(item.price);
-    const isUnchangedKnown = (row) =>
-      row &&
-      row.owner_score != null &&
-      row.price_history_count != null &&
-      row.price_value != null &&
-      listPrice.value != null &&
-      Number(row.price_value) === Number(listPrice.value) &&
-      String(row.price_currency || '').toUpperCase() === String(listPrice.currency || '').toUpperCase();
+    const isUnchangedKnown = (row) => {
+      if (
+        !row ||
+        row.owner_score == null ||
+        row.price_history_count == null ||
+        row.price_value == null ||
+        listPrice.value == null ||
+        Number(row.price_value) !== Number(listPrice.value) ||
+        String(row.price_currency || '').toUpperCase() !== String(listPrice.currency || '').toUpperCase()
+      ) {
+        return false;
+      }
+      if (row.notified === false && row.created_at) {
+        const ageMs = Date.now() - new Date(row.created_at).getTime();
+        if (Number.isFinite(ageMs) && ageMs < 24 * 60 * 60 * 1000) return false;
+      }
+      return true;
+    };
 
     let existingById;
     if (liteById) {
@@ -787,6 +799,7 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
       source: item.source,
     });
 
+    const floorForKey = paramsFacts.floor ?? parseFloors(item.title, rawText).floor ?? null;
     const entityKey = makeEntityKey({
       ...item,
       title: item.title,
@@ -795,6 +808,7 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
       district,
       rooms,
       area,
+      floor: floorForKey,
       price_value: priceValue,
       price_currency: priceCurrency,
       image_url: item.image_url,
@@ -960,14 +974,44 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
       // нужное: квартиры с известным районом уходят в свою тему, без
       // района — в "General" СВОЕЙ группы (но по-прежнему только
       // квартиры), а дома/коммерция — только в свои отдельные группы.
-      const sentTo = await notifyToTopicGroup({ ...listing, resolved_coords: resolvedCoords });
-      await markNotified(listing.id, sentTo);
-      console.log(`[${sourceLabel}] уведомление отправлено (${label.kind}): ${listing.title}`);
+      let marketMedianInfo = null;
+      if (dealType === 'sale' && propertyType === 'apartment' && district && rooms && marketSegment) {
+        try {
+          const medians = await getApartmentSaleMedians(EXCHANGE_RATE_USD_UZS);
+          marketMedianInfo = medians.get(`${district}|${rooms}|${marketSegment}`) || null;
+        } catch (err) {
+          console.warn('[run] не удалось получить медианы:', err?.message || err);
+        }
+      }
+
+      const sentTo = await notifyToTopicGroup({
+        ...listing,
+        resolved_coords: resolvedCoords,
+        market_median_info: marketMedianInfo,
+        ...(sameIdPriceChanged && priceHistorySummary.lastChangePct <= -3
+          ? {
+              previous_price_usd: previousPriceUsd,
+              previous_price_text: previousForSameId?.price || null,
+              reply_to_message_id: previousForSameId?.telegram_message_id || null,
+              reply_to_chat_id: previousForSameId?.telegram_chat_id || null,
+            }
+          : {}),
+      });
+      if (sentTo) {
+        await markNotified(listing.id, sentTo);
+        console.log(`[${sourceLabel}] уведомление отправлено (${label.kind}): ${listing.title}`);
+      } else {
+        console.warn(`[${sourceLabel}] отправка в Telegram вернула null (notified оставлен false): ${listing.title}`);
+      }
     } catch (err) {
       console.error('Ошибка отправки в Telegram:', err.message);
     }
 
     await new Promise((r) => setTimeout(r, 1200));
+    } catch (itemErr) {
+      console.error(`[${sourceLabel}] ошибка обработки объявления ${item?.id || '?'} (${item?.url || '?'}):`, itemErr?.message || itemErr);
+      continue;
+    }
   }
 
   // Само-диагностика: если больше трети OLX-объявлений в этом прогоне

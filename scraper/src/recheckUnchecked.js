@@ -31,6 +31,32 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function isListingGone(url) {
+  if (!url) return false;
+  try {
+    const res = await fetch(url, {
+      method: 'HEAD',
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(6000),
+    });
+    return res.status === 404 || res.status === 410;
+  } catch {
+    return false;
+  }
+}
+
+async function archiveListing(id) {
+  const { error } = await supabase
+    .from('listings')
+    .update({ is_archived: true })
+    .eq('id', id);
+  if (error) {
+    console.warn(`[recheck] ошибка архивации ${id}:`, error.message);
+    return false;
+  }
+  return true;
+}
+
 async function updateListingLabel(id, kind, text, sellerType) {
   const { error } = await supabase
     .from('listings')
@@ -67,8 +93,9 @@ async function main() {
   while (true) {
     let query = supabase
       .from('listings')
-      .select('id, title, raw_text, seller_name, phone_normalized, source, created_at')
+      .select('id, url, title, raw_text, seller_name, phone_normalized, source, created_at')
       .eq('label_kind', 'unchecked')
+      .neq('is_archived', true)
       .gte('created_at', cutoff)
       .order('created_at', { ascending: false })
       .limit(PAGE_SIZE);
@@ -83,6 +110,13 @@ async function main() {
       if (seenIds.has(row.id)) continue;
       seenIds.add(row.id);
       checked++;
+
+      if (await isListingGone(row.url)) {
+        if (await archiveListing(row.id)) {
+          console.log(`[recheck] #${checked} | id=${row.id} -> archived (404/410)`);
+        }
+        continue;
+      }
 
       const text = `${row.title || ''}\n${row.raw_text || ''}`.trim();
       let agentReason = findAgentTextSignal(text);

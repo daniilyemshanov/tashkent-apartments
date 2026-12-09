@@ -9,7 +9,14 @@ const TIMEOUT_MS = 20000;
 const RATE_LIMIT_COOLDOWN_MS = 60000;
 
 const disabledProviders = new Set(); // 401 / 402 / 403 -> отключено до конца запуска
+const disabledModels = new Set(); // 404 (provider:model) -> отключено до конца запуска
 const cooldownUntil = new Map(); // 429 -> timestamp окончания cooldown
+
+export function resetFreeAiStateForTest() {
+  disabledProviders.clear();
+  disabledModels.clear();
+  cooldownUntil.clear();
+}
 
 const SYSTEM_PROMPT =
   'Определи по тексту объявления о недвижимости в Ташкенте, кто его разместил: "owner" (частник/собственник) или "agent" (риелтор/агентство/маклер/застройщик). ' +
@@ -77,6 +84,14 @@ function handleProviderError(name, model, err) {
       console.warn(`[free-ai] ${name} отключён до конца запуска (HTTP ${status}): ${err.message}`);
     }
     return 'disabled';
+  }
+  if (status === 404) {
+    const key = `${name}:${model}`;
+    if (!disabledModels.has(key)) {
+      disabledModels.add(key);
+      console.warn(`[free-ai] модель ${key} отключена до конца запуска (HTTP 404): ${err.message}`);
+    }
+    return 'model_not_found';
   }
   if (status === 429) {
     cooldownUntil.set(name, Date.now() + RATE_LIMIT_COOLDOWN_MS);
@@ -195,6 +210,7 @@ export async function classifyOlxUncheckedWithFreeAi(
     }
     activeCount++;
     for (const model of p.models) {
+      if (disabledModels.has(`${p.name}:${model}`)) continue;
       try {
         const parsed = await p.call(model);
         if (parsed?.seller_type) return { seller_type: parsed.seller_type, district: parsed.district || null, provider: p.name };

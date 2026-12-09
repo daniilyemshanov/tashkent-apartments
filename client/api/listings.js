@@ -19,6 +19,15 @@ const PAGE_SIZE_MAX = 100;
 const LISTING_COLUMNS =
   'id,source,deal_type,property_type,url,title,price,district,rooms,area,phone,label_kind,label_text,created_at,published_at,assigned_to,contacted,flagged_agent,notes,image_url,market_segment,seller_name,price_value,price_currency';
 
+export function sanitizePostgrestSearch(q) {
+  return String(q || '')
+    .trim()
+    .replace(/[,()]/g, ' ')
+    .replace(/[%_]/g, (m) => `\\${m}`)
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'GET') {
     res.status(405).json({ error: 'method not allowed' });
@@ -50,16 +59,21 @@ export default async function handler(req, res) {
     query = query.gte('created_at', cutoff);
   }
 
-  // По умолчанию показываем ТОЛЬКО подтверждённых собственников. ?showAgents=true — для отладки.
+  // По умолчанию показываем ТОЛЬКО подтверждённых собственников и неархивные записи.
+  if (req.query.includeArchived !== 'true') {
+    query = query.neq('is_archived', true);
+  }
   if (req.query.showAgents !== 'true') {
     query = query.eq('label_kind', 'owner').neq('flagged_agent', true);
   }
 
   if (q) {
-    // ilike требует экранировать % и _ (спецсимволы SQL LIKE), иначе
-    // поиск с этими символами в тексте будет вести себя странно
-    const escaped = q.replace(/[%_]/g, (m) => `\\${m}`);
-    query = query.or(`title.ilike.%${escaped}%,district.ilike.%${escaped}%,raw_text.ilike.%${escaped}%`);
+    // ilike требует экранировать % и _ (спецсимволы SQL LIKE), а PostgREST .or()
+    // использует запятые и скобки как разделители фильтров.
+    const escaped = sanitizePostgrestSearch(q);
+    if (escaped) {
+      query = query.or(`title.ilike.%${escaped}%,district.ilike.%${escaped}%,raw_text.ilike.%${escaped}%`);
+    }
   }
 
   if (req.query.deal === 'rent' || req.query.deal === 'sale') {

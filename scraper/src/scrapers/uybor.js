@@ -152,6 +152,9 @@ export async function fetchUyborListings(dealType = 'rent', propertyType = 'apar
   const items = data?.data || data?.items || data?.results || (Array.isArray(data) ? data : []);
 
   console.log(`[uybor-${propertyType}-${dealType}] получено ${items.length} объявлений от API`);
+  if (items.length === 0) {
+    throw new Error(`0 сырых карточек от API Uybor (${propertyType}-${dealType}) — возможна блокировка или смена API`);
+  }
   if (items[0]) {
     // Debug-лог первого объявления целиком — если какие-то поля ниже
     // окажутся пустыми/неверными, этот вывод покажет реальную структуру,

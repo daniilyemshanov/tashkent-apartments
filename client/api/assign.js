@@ -1,5 +1,6 @@
 import { supabase } from './_supabase.js';
 import { requireAuth } from './_auth.js';
+import { syncListingToTelegram } from './_telegramSync.js';
 
 // Зеркало логики кнопки "👤 Беру в работу" из Telegram-бота
 // (telegram-webhook.js, handleAssignCallback), но для сайта: тот, кто
@@ -58,5 +59,6 @@ export default async function handler(req, res) {
     return;
   }
 
+  await syncListingToTelegram(data);
   res.status(200).json(data);
 }

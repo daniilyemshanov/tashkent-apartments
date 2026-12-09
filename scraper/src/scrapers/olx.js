@@ -209,6 +209,10 @@ export async function fetchOlxListings(dealType = 'rent', propertyType = 'apartm
     console.log(`[olx-${dealType}] пропущено ${skippedOld} старых объявлений (не "сегодня"/"вчера")`);
   }
 
+  if (seen.size === 0 && skippedOld === 0) {
+    throw new Error(`0 сырых карточек на странице OLX (${url}) — возможна капча, блокировка или смена вёрстки`);
+  }
+
   return Array.from(seen.values());
 }
 

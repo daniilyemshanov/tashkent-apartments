@@ -120,7 +120,7 @@ jobs:
 
       - name: Установка зависимостей
         if: steps.gate.outputs.skip != 'true'
-        run: npm install
+        run: npm ci
 
       - name: Запуск проверки (${{ matrix.source_group }} / ${{ matrix.deal_type }})
         if: steps.gate.outputs.skip != 'true'
