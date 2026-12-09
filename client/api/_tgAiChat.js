@@ -34,7 +34,9 @@ const ORDINAL_MAP = {
 
 export function parseAgentFlagCommand(text) {
   const src = String(text || '').trim();
-  if (!/(?:агент|риелтор|риэлтор|маклер|посредник)/iu.test(src)) return null;
+  const hasAgentWord = /(?:агент|риелтор|риэлтор|маклер|посредник)/iu.test(src);
+  const hasRemoveNum = /^(?:убери|удали)\s+(?:вариант\s*)?(?:№|#)?(?:\d{1,2}\b|перв|втор|трет|четв|пят)/iu.test(src);
+  if (!hasAgentWord && !hasRemoveNum) return null;
   if (/^(?:только|без)\s/iu.test(src) || /без\s+(?:агент|риелтор|риэлтор|маклер|посредник)/iu.test(src)) return null;
   const numMatch = src.match(/(?:№|#)\s*(\d{1,2})|(\d{1,2})\s*-?\s*(?:й|ой|ий|ый|м|го|му)?(?=\s|$|,)/iu);
   if (numMatch) {
@@ -45,6 +47,33 @@ export function parseAgentFlagCommand(text) {
     if (new RegExp(`(?<![\\p{L}\\p{N}])${word}(?![\\p{L}\\p{N}])`, 'iu').test(src)) return n;
   }
   return null;
+}
+
+function extractListingUrlFromReply(replyTo, num) {
+  const txt = String(replyTo?.text || '');
+  const entities = Array.isArray(replyTo?.entities) ? replyTo.entities : [];
+  if (!txt || !entities.length) return null;
+  const startRe = new RegExp(`(?:^|\\n)\\s*${num}\\.\\s`, 'm');
+  const startMatch = startRe.exec(txt);
+  if (!startMatch) return null;
+  const startOffset = startMatch.index;
+  const rest = txt.slice(startOffset + startMatch[0].length);
+  const nextMatch = /\n\s*\d{1,2}\.\s/.exec(rest);
+  const endOffset = nextMatch ? startOffset + startMatch[0].length + nextMatch.index : txt.length;
+  for (const ent of entities) {
+    if (ent.type !== 'text_link' || !ent.url) continue;
+    if (ent.offset >= startOffset && ent.offset < endOffset) {
+      if (!/t\.me\/|yandex\.|maps\.google/i.test(ent.url)) return ent.url;
+    }
+  }
+  return null;
+}
+
+async function findListingByUrl(url) {
+  if (!url) return null;
+  const { data, error } = await supabase.from('listings').select('id,title,price,district,url').eq('url', url).maybeSingle();
+  throwOnSupabaseError('findListingByUrl', error);
+  return data || null;
 }
 
 function parseShownDetailNumbers(text) {
@@ -347,23 +376,33 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
   }
 
   const userText = text.slice(0, 800);
-  const lastShown = Array.isArray(cur.lastShown) ? cur.lastShown : [];
+  const replyToId = message.reply_to_message?.message_id;
+  const shownByMsgId = cur.shownByMsgId && typeof cur.shownByMsgId === 'object' ? { ...cur.shownByMsgId } : {};
+  const replyShown = replyToId && Array.isArray(shownByMsgId[String(replyToId)]) ? shownByMsgId[String(replyToId)] : null;
+  const lastShown = replyShown || (Array.isArray(cur.lastShown) ? cur.lastShown : []);
   const extraPool = Array.isArray(cur.extraPool) ? cur.extraPool : [];
 
-  // 1) Интерактивная пометка агента прямо в диалоге («3-й это агент», «№2 риелтор»)
+  // 1) Интерактивная пометка агента прямо в диалоге («3-й это агент», «№2 риелтор», «убери 3»)
   const flagNum = !fresh ? parseAgentFlagCommand(userText) : null;
-  if (flagNum && lastShown.length > 0) {
+  if (flagNum && (lastShown.length > 0 || message.reply_to_message?.from?.is_bot)) {
     const allowed = deps.canFlagAgent ? deps.canFlagAgent(message) : true;
     if (!allowed) {
       await sendMsg(chatId, '⛔ Нет прав для пометки объявлений в этом чате.', extra);
       return { ok: false, error: 'forbidden' };
     }
-    const targetIdx = lastShown.findIndex((it) => it.num === flagNum);
-    if (targetIdx === -1) {
+    let target = lastShown.find((it) => it.num === flagNum) || null;
+    if (!target && message.reply_to_message?.from?.is_bot) {
+      const urlFromReply = extractListingUrlFromReply(message.reply_to_message, flagNum);
+      if (urlFromReply) {
+        const findByUrlFn = deps.findListingByUrl || findListingByUrl;
+        const found = await findByUrlFn(urlFromReply);
+        if (found) target = { num: flagNum, ...found };
+      }
+    }
+    if (!target) {
       await sendMsg(chatId, `Не нашёл вариант #${flagNum} среди последних показанных.`, extra);
       return { ok: false, error: 'not_found' };
     }
-    const target = lastShown[targetIdx];
     const actorName = [message.from.first_name, message.from.last_name].filter(Boolean).join(' ') || message.from.username || String(userId);
     const flagFn = deps.flagAgent || flagListingAsAgent;
     await flagFn(target.id, actorName);
@@ -381,12 +420,16 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
 
     const sent = await sendMsg(chatId, replyHtml, { ...extra, reply_to_message_id: message.message_id });
     const botMsgId = sent?.result?.message_id;
+    if (replyToId && shownByMsgId[String(replyToId)]) {
+      shownByMsgId[String(replyToId)] = nextShown.map((it) => ({ num: it.num, id: it.id, title: it.title, price: it.price, district: it.district, url: it.url }));
+    }
     await saveChatFn(chatId, userId, {
       msgs: [...msgs, { role: 'user', content: userText }, { role: 'assistant', content: `Пометил #${flagNum} как агента.` }].slice(-KEEP_MSGS),
       botMsgIds: [...new Set([...(cur.botMsgIds || []), botMsgId].filter(Boolean))].slice(-15),
       lastFilters: prevFilters,
       lastShown: nextShown,
       extraPool: nextPool,
+      shownByMsgId,
       day,
       count: count + 1,
       ts: Date.now(),
@@ -498,6 +541,21 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
     botMsgId = sent?.result?.message_id;
   }
 
+  if (botMsgId && nextLastShown.length > 0) {
+    shownByMsgId[String(botMsgId)] = nextLastShown.map((it) => ({
+      num: it.num,
+      id: it.id,
+      title: it.title,
+      price: it.price,
+      district: it.district,
+      url: it.url,
+    }));
+    const keys = Object.keys(shownByMsgId);
+    if (keys.length > 5) {
+      for (const k of keys.slice(0, keys.length - 5)) delete shownByMsgId[k];
+    }
+  }
+
   const nextMsgs = [...msgs, { role: 'user', content: userText }, { role: 'assistant', content: assistantMemo }].slice(-KEEP_MSGS);
   await saveChatFn(chatId, userId, {
     msgs: nextMsgs,
@@ -505,6 +563,7 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
     lastFilters: localFilters,
     lastShown: nextLastShown,
     extraPool: nextExtraPool,
+    shownByMsgId,
     day,
     count: count + 1,
     ts: Date.now(),

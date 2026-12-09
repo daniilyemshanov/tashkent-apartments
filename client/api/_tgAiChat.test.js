@@ -579,3 +579,103 @@ test('Reply to earlier /ai A message after /ai B still continues session and nev
   );
   assert.ok(resReply.ok);
 });
+
+test('Reply with "3-й это агент" on 5-item list resolves #3 via shownByMsgId and reply_to_message entities fallback', async () => {
+  assert.equal(parseAgentFlagCommand('3-й это агент'), 3);
+  assert.equal(parseAgentFlagCommand('третий агент'), 3);
+  assert.equal(parseAgentFlagCommand('№3 риелтор'), 3);
+  assert.equal(parseAgentFlagCommand('убери 3'), 3);
+
+  const savedStates = new Map();
+  let nextId = 1000;
+  const fiveItems = [1, 2, 3, 4, 5].map((n) => ({
+    id: `olx_five_${n}`,
+    title: `Вариант ${n}`,
+    usd: 500 + n * 20,
+    deal_type: 'rent',
+    district: 'Мирзо-Улугбекский',
+    url: `https://olx.uz/five-${n}`,
+  }));
+
+  const deps = {
+    loadChat: async (c, u) => savedStates.get(`${c}:${u}`) || null,
+    saveChat: async (c, u, st) => savedStates.set(`${c}:${u}`, st),
+    sendMessage: async () => ({ ok: true, result: { message_id: nextId++ } }),
+    editMessageText: async (_c, id) => ({ ok: true, result: { message_id: id } }),
+    runListingChat: async () => ({ ok: false, error: 'ai_unavailable' }),
+    searchListingsTwoTier: async () => ({
+      exact: fiveItems,
+      fallback: [],
+      extraPool: [{ id: 'olx_reserve_6', title: 'Запас 6', usd: 590, deal_type: 'rent', district: 'Мирзо-Улугбекский', url: 'https://olx.uz/five-6' }],
+      filteredAgents: [],
+      hasLandmarkFilter: true,
+    }),
+    canFlagAgent: () => true,
+  };
+
+  // 1. Поиск из 5 вариантов
+  const listRes = await handleTgAiChat(
+    { chat: { id: -1001, type: 'supergroup' }, from: { id: 42 }, message_id: 10, text: '/ai Мирзо-Улугбекский аренда' },
+    'Мирзо-Улугбекский аренда',
+    null,
+    deps
+  );
+  assert.ok(listRes.botMsgId);
+
+  // 2. Перезапишем lastShown другим поиском с 1 элементом (эмулируем сдвиг сессии), но Reply идёт на listRes.botMsgId
+  const curState = savedStates.get('-1001:42');
+  curState.lastShown = [{ num: 1, id: 'other_1', title: 'Другой 1' }];
+
+  const flagged = [];
+  const flagRes = await handleTgAiChat(
+    {
+      chat: { id: -1001, type: 'supergroup' },
+      from: { id: 42, first_name: 'Tim' },
+      message_id: 11,
+      text: '3-й это агент',
+      reply_to_message: { message_id: listRes.botMsgId, from: { is_bot: true }, text: listRes.html },
+    },
+    '3-й это агент',
+    curState,
+    { ...deps, flagAgent: async (id, by) => flagged.push({ id, by }) }
+  );
+  assert.ok(flagRes.ok);
+  assert.deepEqual(flagged, [{ id: 'olx_five_3', by: 'Tim' }]);
+  assert.ok(flagRes.html.includes('🚫 Пометил вариант #3 как агента'));
+
+  // 3. Проверка fallback по reply_to_message.entities (когда shownByMsgId пуст)
+  const replyText = '1. 2-комн\nOLX\n\n2. 2-комн\nOLX\n\n3. 2-комн\nOLX';
+  const offset3 = replyText.indexOf('3. 2-комн') + '3. 2-комн\n'.length;
+  const flaggedFallback = [];
+  const fallbackRes = await handleTgAiChat(
+    {
+      chat: { id: -1001, type: 'supergroup' },
+      from: { id: 42, first_name: 'Tim' },
+      message_id: 12,
+      text: '3-й это агент',
+      reply_to_message: {
+        message_id: 7777,
+        from: { is_bot: true },
+        text: replyText,
+        entities: [{ type: 'text_link', offset: offset3, length: 3, url: 'https://olx.uz/entity-3' }],
+      },
+    },
+    '3-й это агент',
+    {
+      ts: Date.now(),
+      day: curState.day,
+      count: 1,
+      botMsgIds: [7777],
+      msgs: [],
+      lastShown: [{ num: 1, id: 'only_1' }],
+      extraPool: [],
+    },
+    {
+      ...deps,
+      findListingByUrl: async (u) => (u === 'https://olx.uz/entity-3' ? { id: 'olx_ent_3', title: 'Ent 3', url: u } : null),
+      flagAgent: async (id, by) => flaggedFallback.push({ id, by }),
+    }
+  );
+  assert.ok(fallbackRes.ok);
+  assert.deepEqual(flaggedFallback, [{ id: 'olx_ent_3', by: 'Tim' }]);
+});
