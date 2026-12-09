@@ -378,7 +378,15 @@ export function parseLocalSearchFilters(text, prev = {}) {
   const roomsMatches = [...src.matchAll(/(\d)\s*-?\s*(?:комн|xona|хона)/gi)].map((m) => Number(m[1]));
   if (roomsMatches.length) out.rooms = [...new Set(roomsMatches.map((n) => (n >= 5 ? 5 : n)))];
 
-  const pr = parsePriceRange(src);
+  // Игнорируем порядковые номера (1-й, №2, подробнее про 1) и комнаты/площадь, чтобы не путать их с бюджетом
+  const priceSrc = src
+    .replace(/(?:№|#)\s*\d+/g, ' ')
+    .replace(/\d+\s*-?\s*(?:й|ой|ий|ый|м|го|му)(?![\p{L}\p{N}])/giu, ' ')
+    .replace(/\d+\s*-?\s*(?:комн|xona|хона|м2|м²|кв\.?|эт(?:аж)?)\S*/giu, ' ')
+    .trim();
+  const hasBudgetCue = /(?:до|от|\$|у\.е\.|usd|млн|тыс|сум|uzs|\d+\s*[-–—]\s*\d+)/iu.test(priceSrc)
+    || /\b\d{2,}\b/.test(priceSrc) && Number((priceSrc.match(/\d+/) || [0])[0]) >= 50;
+  const pr = hasBudgetCue ? parsePriceRange(priceSrc) : null;
   if (pr) {
     out.priceMin = pr.min;
     out.priceMax = pr.max;

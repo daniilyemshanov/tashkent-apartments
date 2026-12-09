@@ -5,7 +5,7 @@ process.env.SUPABASE_URL ||= 'https://example.supabase.co';
 process.env.SUPABASE_SERVICE_KEY ||= 'test-service-key';
 
 const { formatAnswer, handleTgAiChat, loadContinuation, formatLocalSearchResponse, parseAgentFlagCommand } = await import('./_tgAiChat.js');
-const { splitExactAndFallback, searchListings, searchListingsTwoTier, detectHiddenAgentSignal } = await import('./_chatSearch.js');
+const { splitExactAndFallback, searchListings, searchListingsTwoTier, detectHiddenAgentSignal, parseLocalSearchFilters } = await import('./_chatSearch.js');
 const { mapSearchUrl } = await import('./_mapLinks.js');
 
 test('formatAnswer renders clean Telegram HTML cards and escapes special chars', () => {
@@ -461,4 +461,121 @@ test('formatLocalSearchResponse omits "🛡 Отсеял 0" when filteredAgents 
     }
   );
   assert.deepEqual(receivedLastShown, []);
+});
+
+test('ordinal numbers ("подробнее про 1-й", "№2") never trigger assumedUsd and detail reply attaches lastShown links', async () => {
+  const f1 = parseLocalSearchFilters('подробнее про 1-й', { deal: 'rent' });
+  assert.equal(f1.assumedUsd, false);
+  assert.equal(f1.filters.priceMax, null);
+
+  const f2 = parseLocalSearchFilters('№2', { deal: 'rent' });
+  assert.equal(f2.assumedUsd, false);
+  assert.equal(f2.filters.priceMax, null);
+
+  const res = await handleTgAiChat(
+    { chat: { id: -1001, type: 'supergroup' }, from: { id: 42 }, message_id: 801, text: 'подробнее про 1-й' },
+    'подробнее про 1-й',
+    {
+      ts: Date.now(),
+      day: new Date(Date.now() + 5 * 3600 * 1000).toISOString().slice(0, 10),
+      count: 1,
+      botMsgIds: [800],
+      msgs: [{ role: 'user', content: 'Аренда Феруза' }],
+      lastFilters: { deal: 'rent', landmark: 'Феруза' },
+      lastShown: [
+        {
+          num: 1,
+          id: 'olx_1',
+          title: '1-2/2/4 Массив Феруза',
+          district: 'Мирзо-Улугбекский',
+          url: 'https://olx.uz/item1',
+          telegram_chat_id: '-1004495565046',
+          telegram_message_id: 55,
+        },
+      ],
+      extraPool: [],
+    },
+    {
+      saveChat: async () => {},
+      sendMessage: async () => ({ ok: true, result: { message_id: 802 } }),
+      editMessageText: async () => ({ ok: true, result: { message_id: 802 } }),
+      runListingChat: async () => ({
+        ok: true,
+        replyRaw: '<b>Вариант #1:</b>\nМассив Феруза, 2 этаж из 4.',
+        reply: 'Вариант #1: Массив Феруза, 2 этаж из 4.',
+        cards: [],
+      }),
+    }
+  );
+  assert.ok(res.ok);
+  assert.ok(!res.html.includes('Валюту не указали'));
+  assert.ok(res.html.includes('https://olx.uz/item1'));
+  assert.ok(res.html.includes('https://t.me/c/4495565046/55'));
+  assert.ok(res.html.includes('https://yandex.uz/maps/'));
+});
+
+test('Reply to earlier /ai A message after /ai B still continues session and never stays silent', async () => {
+  const savedStates = new Map();
+  let nextId = 900;
+  const deps = {
+    loadChat: async (c, u) => savedStates.get(`${c}:${u}`) || null,
+    saveChat: async (c, u, st) => savedStates.set(`${c}:${u}`, st),
+    sendMessage: async () => ({ ok: true, result: { message_id: nextId++ } }),
+    editMessageText: async (_c, id) => ({ ok: true, result: { message_id: id } }),
+    runListingChat: async () => ({ ok: false, error: 'ai_unavailable' }),
+    searchListingsTwoTier: async () => ({
+      exact: [{ id: 'x1', title: 'Кушбеги 2-комн', usd: 500, deal_type: 'rent', district: 'Яккасарайский', url: 'https://olx.uz/x1' }],
+      fallback: [],
+      extraPool: [],
+      filteredAgents: [],
+      hasLandmarkFilter: true,
+    }),
+  };
+
+  // /ai A
+  const resA = await handleTgAiChat(
+    { chat: { id: -1001, type: 'supergroup' }, from: { id: 42 }, message_id: 1, text: '/ai Кушбеги аренда' },
+    'Кушбеги аренда',
+    null,
+    deps
+  );
+  assert.ok(resA.botMsgId);
+
+  // /ai B (новая команда /ai)
+  const resB = await handleTgAiChat(
+    { chat: { id: -1001, type: 'supergroup' }, from: { id: 42 }, message_id: 2, text: '/ai Чиланзар аренда' },
+    'Чиланзар аренда',
+    null,
+    deps
+  );
+  assert.ok(resB.botMsgId);
+
+  // Reply на сообщение от /ai A -> loadContinuation обязан подхватить сессию
+  const cont = await loadContinuation(
+    {
+      chat: { id: -1001, type: 'supergroup' },
+      from: { id: 42 },
+      message_id: 3,
+      text: 'до 500$',
+      reply_to_message: { message_id: resA.botMsgId, from: { is_bot: true }, text: 'Выдача A' },
+    },
+    deps.loadChat
+  );
+  assert.ok(cont, 'Reply on earlier /ai A message must not return null');
+  assert.ok(cont.botMsgIds.includes(resA.botMsgId));
+  assert.ok(cont.botMsgIds.includes(resB.botMsgId));
+
+  const resReply = await handleTgAiChat(
+    {
+      chat: { id: -1001, type: 'supergroup' },
+      from: { id: 42 },
+      message_id: 3,
+      text: 'до 500$',
+      reply_to_message: { message_id: resA.botMsgId, from: { is_bot: true }, text: 'Выдача A' },
+    },
+    'до 500$',
+    cont,
+    deps
+  );
+  assert.ok(resReply.ok);
 });

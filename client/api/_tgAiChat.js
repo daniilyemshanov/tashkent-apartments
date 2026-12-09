@@ -154,7 +154,9 @@ export async function loadContinuation(message, loadChatImpl = loadChat) {
   if (replyTo?.from?.is_bot) {
     if (Date.now() - state.ts > SESSION_TTL_MS) return null;
     if (state.botMsgIds?.includes(replyTo.message_id)) return state;
-    return null;
+    // Активная сессия есть, но Reply на более старое сообщение бота — не молчим:
+    // прокидываем текст того сообщения как контекст.
+    return { ...state, repliedText: replyTo.text || null };
   }
 
   if (Date.now() - state.ts <= ACTIVE_CONTINUATION_TTL_MS) {
@@ -381,7 +383,7 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
     const botMsgId = sent?.result?.message_id;
     await saveChatFn(chatId, userId, {
       msgs: [...msgs, { role: 'user', content: userText }, { role: 'assistant', content: `Пометил #${flagNum} как агента.` }].slice(-KEEP_MSGS),
-      botMsgIds: [...(cur.botMsgIds || []), botMsgId].filter(Boolean).slice(-12),
+      botMsgIds: [...new Set([...(cur.botMsgIds || []), botMsgId].filter(Boolean))].slice(-15),
       lastFilters: prevFilters,
       lastShown: nextShown,
       extraPool: nextPool,
@@ -392,7 +394,9 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
     return { ok: true, html: replyHtml, botMsgId, flaggedId: target.id, replacementId: replacementRaw?.id || null };
   }
 
-  const { filters: localFilters, assumedUsd } = parseLocalSearchFilters(userText, prevFilters);
+  const { filters: localFilters, assumedUsd: rawAssumedUsd } = parseLocalSearchFilters(userText, prevFilters);
+  const detailNums = !fresh ? parseShownDetailNumbers(userText) : [];
+  const assumedUsd = rawAssumedUsd && detailNums.length === 0;
 
   // Если тип сделки ещё не указан, сразу показываем быстрые кнопки + число вариантов в базе вместо сухого допроса
   if (!localFilters.deal && msgs.length === 0) {
@@ -419,7 +423,7 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
     const botMsgId = sent?.result?.message_id;
     await saveChatFn(chatId, userId, {
       msgs: [...msgs, { role: 'user', content: userText }],
-      botMsgIds: [...(fresh ? [] : cur.botMsgIds || []), botMsgId].filter(Boolean).slice(-12),
+      botMsgIds: [...new Set([...(cur.botMsgIds || []), botMsgId].filter(Boolean))].slice(-15),
       lastFilters: localFilters,
       day,
       count: count + 1,
@@ -431,7 +435,10 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
   const placeholder = await sendMsg(chatId, '💬 Думаю, ищу по базе…', { ...extra, reply_to_message_id: message.message_id });
   const placeholderId = placeholder?.result?.message_id;
 
-  const result = await runChatFn([...msgs, { role: 'user', content: userText }], `tg:${userId}`, { lastShown: fresh ? [] : lastShown });
+  const promptUserText = cur.repliedText
+    ? `${userText}\n[Ответ на предыдущее сообщение бота: ${String(cur.repliedText).slice(0, 500)}]`
+    : userText;
+  const result = await runChatFn([...msgs, { role: 'user', content: promptUserText }], `tg:${userId}`, { lastShown: fresh ? [] : lastShown });
 
   let html;
   let assistantMemo;
@@ -439,7 +446,6 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
   let nextExtraPool = fresh ? [] : extraPool;
 
   if (!result.ok) {
-    const detailNums = !fresh ? parseShownDetailNumbers(userText) : [];
     const matchedShown = detailNums.length ? lastShown.filter((it) => detailNums.includes(it.num)) : [];
     if (matchedShown.length > 0) {
       html = formatShownItemDetails(matchedShown);
@@ -457,6 +463,19 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
     }
   } else {
     html = formatAnswer(result.replyRaw, result.cards, msgs.length === 0);
+    if (detailNums.length > 0 && !/<a\s+href=/i.test(html)) {
+      const matchedShown = lastShown.filter((it) => detailNums.includes(it.num));
+      const linksBlock = matchedShown
+        .map((it) => {
+          const mapUrl = mapSearchUrl([it.district_raw || it.title, it.district, 'Ташкент'].filter(Boolean).join(', '));
+          return linkLine({ url: it.url, tg: telegramPostLink(it), map: mapUrl });
+        })
+        .filter(Boolean)
+        .join('\n');
+      if (linksBlock && html.length + linksBlock.length + 2 <= MAX_TG_CHARS) {
+        html += `\n\n${linksBlock}`;
+      }
+    }
     if (assumedUsd && !/валюту не указа/i.test(html)) {
       const note = '\n\n<i>ℹ️ Валюту не указали — ищу в $ (для сумов допишите «млн»).</i>';
       if (html.length + note.length <= MAX_TG_CHARS) html += note;
@@ -482,7 +501,7 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
   const nextMsgs = [...msgs, { role: 'user', content: userText }, { role: 'assistant', content: assistantMemo }].slice(-KEEP_MSGS);
   await saveChatFn(chatId, userId, {
     msgs: nextMsgs,
-    botMsgIds: [...(fresh ? [] : cur.botMsgIds || []), placeholderId, botMsgId].filter(Boolean).slice(-12),
+    botMsgIds: [...new Set([...(cur.botMsgIds || []), placeholderId, botMsgId].filter(Boolean))].slice(-15),
     lastFilters: localFilters,
     lastShown: nextLastShown,
     extraPool: nextExtraPool,
