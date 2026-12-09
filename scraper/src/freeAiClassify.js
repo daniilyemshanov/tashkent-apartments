@@ -1,5 +1,5 @@
 // Опциональная проверка OLX-объявлений со статусом `unchecked` через
-// бесплатные ИИ-провайдеры (Groq / Gemini / Mistral), чтобы отсеивать
+// бесплатные ИИ-провайдеры (Gemini / Groq / Mistral), чтобы отсеивать
 // скрытых риелторов без затрат на платный Anthropic API.
 // Включается флагом USE_FREE_AI_FOR_OLX_UNCHECKED=true.
 
@@ -106,7 +106,13 @@ export async function classifyOlxUncheckedWithFreeAi(
   if (process.env.GEMINI_API_KEY) {
     providers.push({
       name: 'gemini',
-      models: [...new Set([process.env.GEMINI_MODEL || 'gemini-2.5-flash', 'gemini-2.5-flash-lite'])],
+      models: [...new Set([
+        process.env.GEMINI_MODEL,
+        'gemini-flash-lite-latest',
+        'gemini-flash-latest',
+        'gemini-3.8-flash',
+        'gemini-2.5-flash',
+      ].filter(Boolean))],
       call: async (model) => {
         const data = await postJson(
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`,
@@ -124,7 +130,7 @@ export async function classifyOlxUncheckedWithFreeAi(
   if (process.env.GROQ_API_KEY) {
     providers.push({
       name: 'groq',
-      models: [...new Set([process.env.GROQ_MODEL || 'llama-3.1-8b-instant', 'openai/gpt-oss-20b'])],
+      models: [...new Set([process.env.GROQ_MODEL, 'llama-3.1-8b-instant'].filter(Boolean))],
       call: async (model) => {
         const data = await postJson(
           'https://api.groq.com/openai/v1/chat/completions',

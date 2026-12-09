@@ -276,8 +276,9 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
     // title доступен там), остальные источники — на этапе деталей
     // (details.marketSegment ниже, там доступно полное описание).
     let marketSegment = item.market_segment ?? null;
+    let details = null;
     try {
-      const details = await getCachedDetails(fetchDetails, item.url);
+      details = await getCachedDetails(fetchDetails, item.url);
       if (details?.description) rawText = `${item.title}\n${details.description}`;
       if (details?.marketSegment) marketSegment = details.marketSegment;
       sellerName = details?.sellerName || item.seller_name || null;

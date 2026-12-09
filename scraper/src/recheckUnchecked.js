@@ -19,7 +19,7 @@ const PHONE_REUSE_THRESHOLD = 2;
 const SELLER_REUSE_THRESHOLD = 2;
 
 const useAi = process.argv.includes('--ai');
-const hasAiKey = Boolean(process.env.GROQ_API_KEY || process.env.GEMINI_API_KEY || process.env.MISTRAL_API_KEY);
+const hasAiKey = Boolean(process.env.GEMINI_API_KEY || process.env.GROQ_API_KEY || process.env.MISTRAL_API_KEY);
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
@@ -58,7 +58,7 @@ async function main() {
   let stayedUnchecked = 0;
 
   if (useAi && !hasAiKey) {
-    console.warn('[recheck] Передан --ai, но не задан ни один ключ (GROQ_API_KEY / GEMINI_API_KEY / MISTRAL_API_KEY). Продолжаю только по правилам.');
+    console.warn('[recheck] Передан --ai, но не задан ни один ключ (GEMINI_API_KEY / GROQ_API_KEY / MISTRAL_API_KEY). Продолжаю только по правилам.');
   }
 
   const seenIds = new Set();
