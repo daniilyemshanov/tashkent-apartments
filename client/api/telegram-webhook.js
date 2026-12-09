@@ -499,7 +499,7 @@ async function runSearch(filters) {
   const cutoff = new Date(Date.now() - SEARCH_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
 
   let query = supabase.from('listings')
-    .select('id,title,price,price_value,price_currency,deal_type,district,rooms,area,floor,floors_total,url,label_kind,created_at,published_at,phone,assigned_to,contacted,telegram_chat_id,telegram_message_id')
+    .select('id,title,price,price_value,price_currency,deal_type,district,district_raw,rooms,area,url,label_kind,created_at,published_at,phone,assigned_to,contacted,telegram_chat_id,telegram_message_id')
     .order('created_at', { ascending: false })
     .limit(SEARCH_MAX_ROWS)
     .eq('label_kind', 'owner')
@@ -560,10 +560,9 @@ async function runSearch(filters) {
     price_currency: l.price_currency,
     deal_type: l.deal_type,
     district: l.district,
+    district_raw: l.district_raw,
     rooms: l.rooms,
     area: l.area,
-    floor: l.floor,
-    floors_total: l.floors_total,
     url: l.url,
     label_kind: l.label_kind,
     created_at: l.created_at,

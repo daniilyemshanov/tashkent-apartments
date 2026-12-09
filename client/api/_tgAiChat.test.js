@@ -412,3 +412,53 @@ test('"подробнее про 1-й" uses lastShown from session without losin
   assert.ok(res.html.includes('+998901234567'));
   assert.equal(savedStates.get('-1001:42').lastShown[0].id, 'olx_10');
 });
+
+test('formatLocalSearchResponse omits "🛡 Отсеял 0" when filteredAgents is empty, and explicit /ai starts clean context', async () => {
+  const html = formatLocalSearchResponse(
+    {
+      exact: [{ id: '1', title: 'Массив Феруза Экобазар', usd: 500, deal_type: 'rent', district: 'Мирзо-Улугбекский', url: 'https://olx.uz/1' }],
+      fallback: [],
+      filteredAgents: [],
+      hasLandmarkFilter: true,
+    },
+    { filters: { landmark: 'Феруза', deal: 'rent' }, assumedUsd: false }
+  );
+  assert.ok(!html.includes('Отсеял'));
+
+  const split = splitExactAndFallback(
+    [{ id: 'f1', title: 'Аренда ! 1-2\\2\\4 Массив Феруза Экобазар', district: 'Мирзо-Улугбекский', raw_text: '' }],
+    'ЖК Феруза',
+    5
+  );
+  assert.equal(split.exact.length, 1);
+
+  let receivedLastShown = ['stale'];
+  const staleState = {
+    ts: Date.now() - 3600 * 1000,
+    day: new Date(Date.now() + 5 * 3600 * 1000).toISOString().slice(0, 10),
+    count: 1,
+    botMsgIds: [10],
+    msgs: [{ role: 'user', content: 'старый запрос' }],
+    lastFilters: { deal: 'sale', district: ['Чиланзарский'] },
+    lastShown: [{ num: 1, id: 'old_1', title: 'Старый вариант' }],
+    extraPool: [],
+  };
+  await handleTgAiChat(
+    { chat: { id: -1001, type: 'supergroup' }, from: { id: 42 }, message_id: 700, text: '/ai Мирзо-Улугбекский · ЖК Феруза Аренда до 700$' },
+    'Мирзо-Улугбекский · ЖК Феруза Аренда до 700$',
+    null,
+    {
+      loadChat: async () => staleState,
+      saveChat: async () => {},
+      sendMessage: async () => ({ ok: true, result: { message_id: 701 } }),
+      editMessageText: async () => ({ ok: true, result: { message_id: 701 } }),
+      runListingChat: async (msgs, _who, opts) => {
+        receivedLastShown = opts.lastShown;
+        assert.equal(msgs.length, 1);
+        return { ok: false, error: 'ai_unavailable' };
+      },
+      searchListingsTwoTier: async () => ({ exact: [], fallback: [], extraPool: [], filteredAgents: [] }),
+    }
+  );
+  assert.deepEqual(receivedLastShown, []);
+});

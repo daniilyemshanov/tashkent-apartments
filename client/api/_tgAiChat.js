@@ -77,7 +77,7 @@ function toShownItem(it, num) {
     rooms: it.rooms ?? null,
     area: it.area ?? null,
     district: it.district || null,
-    address: it.address || null,
+    district_raw: it.district_raw || it.address || null,
     raw_text: String(it.raw_text || it.text || '').slice(0, 700) || null,
     seller_name: it.seller_name || null,
     phone: it.phone || null,
@@ -94,12 +94,12 @@ export function formatShownItemDetails(items) {
   return items
     .map((it) => {
       const head = `<b>#${it.num}. ${escapeHtml(it.title || 'Вариант')}</b>${it.price ? ` · ${escapeHtml(it.price)}` : ''}`;
-      const loc = [it.district, it.address].filter(Boolean).join(', ');
+      const loc = [it.district, it.district_raw].filter(Boolean).join(', ');
       const meta = [loc ? `📍 ${escapeHtml(loc)}` : null, it.seller_name ? `👤 ${escapeHtml(it.seller_name)}` : null, it.phone ? `📞 ${escapeHtml(it.phone)}` : null]
         .filter(Boolean)
         .join(' · ');
       const desc = it.raw_text ? `\n<blockquote>${escapeHtml(it.raw_text)}</blockquote>` : '';
-      const mapUrl = mapSearchUrl([it.address || it.title, it.district, 'Ташкент'].filter(Boolean).join(', '));
+      const mapUrl = mapSearchUrl([it.district_raw || it.title, it.district, 'Ташкент'].filter(Boolean).join(', '));
       const links = linkLine({ url: it.url, tg: telegramPostLink(it), map: mapUrl });
       return [head, meta, desc, links].filter(Boolean).join('\n');
     })
@@ -332,7 +332,8 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
   }
 
   const cur = state || (await loadChatFn(chatId, userId)) || {};
-  const fresh = !cur.ts || Date.now() - cur.ts > SESSION_TTL_MS;
+  const isExplicitNewCmd = state == null && /^\/(?:ai|чат|помощник)(?:@\w+)?\b/i.test(String(message.text || '').trim());
+  const fresh = isExplicitNewCmd || !cur.ts || Date.now() - cur.ts > SESSION_TTL_MS;
   const msgs = fresh ? [] : cur.msgs || [];
   const prevFilters = fresh ? {} : cur.lastFilters || {};
   const day = today();

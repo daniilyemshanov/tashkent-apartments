@@ -163,7 +163,7 @@ export async function searchListings(a = {}, deps = {}) {
   let q = db
     .from('listings')
     .select(
-      'id,title,price,price_value,price_currency,district,address,rooms,area,label_kind,url,raw_text,image_url,published_at,created_at,' +
+      'id,title,price,price_value,price_currency,district,district_raw,rooms,area,label_kind,url,raw_text,image_url,published_at,created_at,' +
         'deal_type,property_type,price_per_sqm,below_market,below_market_pct,deal_score,market_segment,urgency_phrase,price_drop_count,last_price_change_pct,' +
         'seller_name,phone,assigned_to,contacted,notes,telegram_chat_id,telegram_message_id,telegram_deleted'
     )
@@ -246,7 +246,7 @@ export async function searchListings(a = {}, deps = {}) {
       area: r.area,
       rooms: r.rooms,
       district: r.district,
-      address: clip(r.address, 120),
+      district_raw: clip(r.district_raw, 120),
       deal_type: r.deal_type,
       seller_name: clip(r.seller_name, 60),
       phone: r.phone || null,
@@ -322,12 +322,20 @@ export function normalizeLandmarkVariants(raw) {
   if (!cleaned || cleaned.length < 3) return [];
   const lower = cleaned.toLowerCase();
   const lat = toLat(lower);
-  return [...new Set([lower, lat].filter((v) => v.length >= 3))];
+  const out = new Set([lower, lat]);
+  // Добавляем основу без окончания для русских/узбекских падежей (Феруза -> феруз, Чиланзаре -> чиланзар)
+  for (const v of [lower, lat]) {
+    if (v.length >= 5 && !/\s/.test(v)) {
+      const stem = v.replace(/[аеиоуыэюя]$/i, '');
+      if (stem.length >= 4) out.add(stem);
+    }
+  }
+  return [...out].filter((v) => v.length >= 3);
 }
 
 export function matchesLandmark(row, landmarkVariants) {
   if (!landmarkVariants?.length) return false;
-  const hayRaw = `${row.title || ''} ${row.address || ''} ${row.raw_text || ''}`.toLowerCase();
+  const hayRaw = `${row.title || ''} ${row.district_raw || ''} ${row.address || ''} ${row.raw_text || ''}`.toLowerCase();
   const hayLat = toLat(hayRaw);
   return landmarkVariants.some((v) => hayRaw.includes(v) || hayLat.includes(v));
 }
