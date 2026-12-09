@@ -703,3 +703,32 @@ test('Reply with "3-й это агент" on 5-item list resolves #3 via shownBy
   assert.equal(errRes.error, 'flag_failed');
   assert.ok(errMsgs.some((t) => t.includes('Не удалось обновить статус объявления в базе')));
 });
+
+test('AI search and extraPool strictly exclude flagged_agent/agent/archived/duplicate and strip CSS seller_name', async () => {
+  const mixed = [
+    { id: 'a1', title: 'Феруза 1', district: 'Мирзо-Улугбекский', label_kind: 'agent', url: 'https://olx.uz/a1' },
+    { id: 'a2', title: 'Феруза 2', district: 'Мирзо-Улугбекский', flagged_agent: true, url: 'https://olx.uz/a2' },
+    { id: 'a3', title: 'Феруза 3', district: 'Мирзо-Улугбекский', is_archived: true, url: 'https://olx.uz/a3' },
+    { id: 'a4', title: 'Феруза 4', district: 'Мирзо-Улугбекский', is_duplicate: true, url: 'https://olx.uz/a4' },
+    { id: 'ok1', title: 'Феруза чистая', district: 'Мирзо-Улугбекский', label_kind: 'owner', seller_name: '.css-jeibu2{max-width:120px;}', url: 'https://olx.uz/ok1' },
+  ];
+  const split = splitExactAndFallback(mixed, 'Феруза', 5);
+  assert.deepEqual(split.exact.map((r) => r.id), ['ok1']);
+  assert.equal(split.extraPool.length, 0);
+
+  const fakeQuery = {
+    select() { return this; },
+    neq() { return this; },
+    eq() { return this; },
+    in() { return this; },
+    gte() { return this; },
+    lte() { return this; },
+    or() { return this; },
+    not() { return this; },
+    order() { return this; },
+    limit: async () => ({ data: mixed, error: null }),
+  };
+  const res = await searchListings({ deal: 'rent' }, { supabase: { from: () => fakeQuery }, getUsdRate: async () => ({ rate: 12700 }) });
+  assert.deepEqual(res.items.map((i) => i.id), ['ok1']);
+  assert.equal(res.items[0].seller_name, undefined);
+});

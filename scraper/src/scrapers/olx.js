@@ -5,6 +5,14 @@ import { detectMarketSegment } from '../marketSegment.js';
 import { extractParamsFromHtml, extractImageUrlsFromHtml } from '../postFormat.js';
 import { extractCoordsFromHtml } from '../geoCoords.js';
 
+const CSS_JUNK_RE = /\.css-|[{}]|max-width|max-height|px;|@media/i;
+
+export function sanitizeSellerName(name) {
+  const s = String(name || '').replace(/\s+/g, ' ').trim();
+  if (!s || CSS_JUNK_RE.test(s)) return null;
+  return s;
+}
+
 // Два раздела — аренда и продажа квартир по Ташкенту. Забираем ВСЕ
 // объявления в каждом, не только помеченные сайтом "от собственника"
 // (часть реальных собственников просто не ставят эту галочку).
@@ -372,8 +380,10 @@ export async function fetchOlxDetails(url, { skipPhone = false } = {}) {
     sellerAvatarAlt = asideCard.find('img').attr('alt') || '';
     const asideLinkClone = asideLink.clone();
     asideLinkClone.find('style, script').remove();
-    sellerCardName = asideLinkClone.find('h4, h3, [data-cy="seller_name"], [data-testid="seller-name"]').first().text().trim() ||
-      asideLinkClone.text().replace(/на\s+OLX\s+с.*$/i, '').replace(/Онлайн.*$/i, '').replace(/\s+/g, ' ').trim();
+    sellerCardName = sanitizeSellerName(
+      asideLinkClone.find('h4, h3, [data-cy="seller_name"], [data-testid="seller-name"]').first().text() ||
+        asideLinkClone.text().replace(/на\s+OLX\s+с.*$/i, '').replace(/Онлайн.*$/i, '')
+    ) || '';
   }
   const AGENT_NAME_HINT_RE =
     /риэлтор|риелтор|маклер|realtor|\brealty\b|real\s*estate|недвижимост|агентств|\bagency\b|\bagent\b|rieltor|riyelter|makler|agentlik|ko['’]?chmas\s+mulk/i;
@@ -492,13 +502,13 @@ export async function fetchOlxDetails(url, { skipPhone = false } = {}) {
   // Имя продавца — сначала пробуем то, что уже нашли в карточке
   // "ПОЛЬЗОВАТЕЛЬ" выше (sellerCardName), это самый надёжный источник.
   let sellerName =
-    sellerCardName ||
-    $('[data-cy="seller_name"]').text().trim() ||
-    $('[data-testid="seller-name"]').text().trim() ||
+    sanitizeSellerName(sellerCardName) ||
+    sanitizeSellerName($('[data-cy="seller_name"]').text()) ||
+    sanitizeSellerName($('[data-testid="seller-name"]').text()) ||
     '';
   if (!sellerName && authorLinkEl) {
     // запасной вариант: заголовок рядом с найденной ссылкой на профиль
-    sellerName = $(authorLinkEl).closest('div').find('h4, h3, [class*="name"]').first().text().trim();
+    sellerName = sanitizeSellerName($(authorLinkEl).closest('div').find('h4, h3, [class*="name"]').first().text()) || '';
   }
 
   // "Тип жилья: Вторичный рынок" / "Новостройка" — стандартная строка
@@ -526,12 +536,12 @@ export async function fetchOlxDetails(url, { skipPhone = false } = {}) {
 
   if (!sellerName) {
     const sn = bodyText.match(/ПОЛЬЗОВАТЕЛЬ\s+(.{2,40}?)\s+на\s+OLX\s+с/i);
-    if (sn) sellerName = sn[1].trim();
+    if (sn) sellerName = sanitizeSellerName(sn[1]) || '';
   }
 
   return {
     description,
-    sellerName: sellerName || null,
+    sellerName: sanitizeSellerName(sellerName),
     sellerListingsUrl,
     sellerNameLooksLikeAgent,
     sellerIsOrganization: sellerIsBusiness,

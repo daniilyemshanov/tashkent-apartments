@@ -196,6 +196,7 @@ export async function runListingChat(rawHistory, who = '?', options = {}) {
         } else if (tu.name === 'search_listings') {
           out = await searchListings(tu.input || {});
           for (const it of out.items || []) {
+            if (it.is_archived === true || it.is_duplicate === true || it.label_kind === 'agent' || it.flagged_agent === true) continue;
             seen.set(it.id, {
               id: it.id,
               title: it.title,

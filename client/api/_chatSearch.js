@@ -23,6 +23,13 @@ const HIDDEN_AGENT_PATTERNS = [
   { re: /boshqa\s+variantlar\s+bor/i, reason: 'boshqa variantlar bor' },
 ];
 
+const CSS_JUNK_RE = /\.css-|[{}]|max-width|max-height|px;|@media/i;
+function cleanSellerName(name) {
+  const s = clip(name, 60);
+  if (!s || CSS_JUNK_RE.test(s)) return null;
+  return s;
+}
+
 export function detectHiddenAgentSignal(row) {
   const hay = `${row?.title || ''} ${row?.raw_text || ''} ${row?.text || ''} ${row?.seller_name || ''}`;
   for (const { re, reason } of HIDDEN_AGENT_PATTERNS) {
@@ -163,7 +170,7 @@ export async function searchListings(a = {}, deps = {}) {
   let q = db
     .from('listings')
     .select(
-      'id,title,price,price_value,price_currency,district,district_raw,rooms,area,label_kind,url,raw_text,image_url,published_at,created_at,' +
+      'id,title,price,price_value,price_currency,district,district_raw,rooms,area,label_kind,flagged_agent,is_archived,is_duplicate,url,raw_text,image_url,published_at,created_at,' +
         'deal_type,property_type,price_per_sqm,below_market,below_market_pct,deal_score,market_segment,urgency_phrase,price_drop_count,last_price_change_pct,' +
         'seller_name,phone,assigned_to,contacted,notes,telegram_chat_id,telegram_message_id,telegram_deleted'
     )
@@ -222,6 +229,9 @@ export async function searchListings(a = {}, deps = {}) {
   const filteredAgents = [];
   const cleanRows = [];
   for (const r of data) {
+    if (r.is_archived === true || r.is_duplicate === true || r.label_kind === 'agent' || r.flagged_agent === true) {
+      continue;
+    }
     const sig = detectHiddenAgentSignal(r);
     if (sig && (a.ownerOnly || a.filterHiddenAgents !== false)) {
       filteredAgents.push({ id: r.id, reason: sig.reason });
@@ -248,7 +258,7 @@ export async function searchListings(a = {}, deps = {}) {
       district: r.district,
       district_raw: clip(r.district_raw, 120),
       deal_type: r.deal_type,
-      seller_name: clip(r.seller_name, 60),
+      seller_name: cleanSellerName(r.seller_name),
       phone: r.phone || null,
       assigned_to: r.assigned_to || null,
       contacted: Boolean(r.contacted),
@@ -424,14 +434,16 @@ export function parseLocalSearchFilters(text, prev = {}) {
  *  2) fallback — запасные в том же районе (только если exact < 5)
  */
 export function splitExactAndFallback(rows, landmark, limit = 5) {
+  const activeRows = (rows || []).filter(
+    (r) => r && r.is_archived !== true && r.is_duplicate !== true && r.label_kind !== 'agent' && r.flagged_agent !== true
+  );
   const variants = normalizeLandmarkVariants(landmark);
   if (!variants.length) {
-    const list = rows || [];
-    return { exact: list.slice(0, limit), fallback: [], extraPool: list.slice(limit, limit + 10), hasLandmarkFilter: false };
+    return { exact: activeRows.slice(0, limit), fallback: [], extraPool: activeRows.slice(limit, limit + 10), hasLandmarkFilter: false };
   }
   const exact = [];
   const rest = [];
-  for (const r of rows || []) {
+  for (const r of activeRows) {
     if (matchesLandmark(r, variants)) exact.push(r);
     else rest.push(r);
   }

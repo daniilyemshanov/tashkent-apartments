@@ -111,7 +111,7 @@ function toShownItem(it, num) {
     district: it.district || null,
     district_raw: it.district_raw || it.address || null,
     raw_text: String(it.raw_text || it.text || '').slice(0, 700) || null,
-    seller_name: it.seller_name || null,
+    seller_name: it.seller_name && !/\.css-|[{}]|max-width|max-height|px;|@media/i.test(it.seller_name) ? it.seller_name : null,
     phone: it.phone || null,
     url: it.url || null,
     telegram_chat_id: it.telegram_chat_id || null,
@@ -425,7 +425,9 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
     }
 
     const nextShown = lastShown.filter((it) => it.num !== flagNum);
-    const nextPool = [...extraPool];
+    const nextPool = extraPool.filter(
+      (it) => it && it.id !== target.id && it.flagged_agent !== true && it.label_kind !== 'agent' && it.is_archived !== true
+    );
     const replacementRaw = nextPool.shift();
     let replyHtml = `🚫 Пометил вариант #${flagNum} как агента и убрал из поиска.`;
     if (replacementRaw) {
