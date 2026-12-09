@@ -23,8 +23,19 @@ const CYR_TO_LAT = {
  *  - транслитерация русской и узбекской кириллицы в единую латиницу;
  *  - очистка пунктуации.
  */
+const NON_MASSIV_BLOCK_MARKER =
+  '(?:блок[а-яё]*|blok(?:i|ida|lari|lar)?|корпус[а-яё]*|korpus[a-z]*|секци[а-яё]*|sektsiy[a-z]*|литер[а-яё]?|подъезд[а-яё]*|podyezd[a-z]*|павильон[а-яё]*|pavilyon[a-z]*|офис[а-яё]*|ofis[a-z]*|магазин[а-яё]*|dokon[a-z]*)';
+const BLOCK_CODE_PREFIX_RE = new RegExp(`${NON_MASSIV_BLOCK_MARKER}[\\s"«»'()]*[cс][\\s-]?[1-6](?![0-9])`, 'gi');
+const BLOCK_CODE_SUFFIX_RE = new RegExp(`(?:^|[^a-zа-яё0-9])[cс][\\s-]?[1-6][\\s"«»'()]*${NON_MASSIV_BLOCK_MARKER}`, 'gi');
+
+function stripNonMassivBlockTokens(str) {
+  return String(str || '')
+    .replace(BLOCK_CODE_PREFIX_RE, ' ')
+    .replace(BLOCK_CODE_SUFFIX_RE, ' ');
+}
+
 export function normalizeUzGeoText(str) {
-  const lower = String(str || '')
+  const lower = stripNonMassivBlockTokens(str)
     .toLowerCase()
     .replace(/['‘’ʻʼ`]/g, '')
     .replace(/[«»".,/\\()[\]:;!?]/g, ' ');
@@ -204,8 +215,10 @@ const DISTRICT_LANDMARKS = [
       'минор', 'minor',
       'шахристан', 'шахристанская', 'shahriston', 'shaxriston', 'хабиб абдуллаев',
       'туркистон', 'туркестан', 'turkiston', 'turkestan',
-      'юнус раджаби', 'yunus rajabiy',
-      'абдулла кодыри', 'абдуллы кадыри', 'abdulla qodiriy',
+      'юнус раджаби', 'yunus rajabiy', 'yunus rajabi',
+      'абдулла кодыри', 'абдуллы кадыри', 'abdulla qodiriy', 'abdulla qodirii',
+      'амир темур хиёбони', 'amir temur xiyoboni', 'amir temur hiyoboni',
+      'мустакиллик майдони', 'mustaqilliq maidoni', 'mustaqillik maydoni',
       // Ориентиры, массивы, улицы, ЖК
       'алайский базар', 'алайский',
       'ц-4', 'ц4', 'ц-5', 'ц5', 'ц-6', 'ц6', 'c-4', 'c4', 'c-5', 'c5', 'c-6', 'c6',
@@ -311,6 +324,7 @@ const DISTRICT_LANDMARKS = [
       'чарогбон', 'charogbon',
       'хумсан', 'xumsan',
       'ташкент индекс', 'тошкент индекс', 'tashkent index',
+      'тк index', 'торгового комплекса index', 'торговый комплекс index', 'index savdo majmuasi', 'тк индекс',
       'дарё буйи', 'daryo boyi', 'янги турмуш', 'yangi turmush',
     ]),
   },
@@ -567,8 +581,8 @@ export const TASHKENT_METRO_STATIONS = [
   { name: 'Буюк Ипак Йули', lat: 41.3264, lng: 69.3282, aliases: ['буюк ипак йули', 'максим горький', 'buyuk ipak yoli', 'maksim gorkiy'] },
   { name: 'Пушкин', lat: 41.3212, lng: 69.3125, aliases: ['пушкин', 'пушкина', 'пушкинская', 'pushkin'] },
   { name: 'Хамид Алимджан', lat: 41.3173, lng: 69.2951, aliases: ['хамид алимджан', 'хамида алимджана', 'hamid olimjon'] },
-  { name: 'Амир Темур Хиёбони', lat: 41.3121, lng: 69.2825, aliases: ['амир темур хиёбони', 'сквер', 'amir temur xiyoboni'] },
-  { name: 'Мустакиллик Майдони', lat: 41.3114, lng: 69.2704, aliases: ['мустакиллик', 'mustaqillik'] },
+  { name: 'Амир Темур Хиёбони', lat: 41.3121, lng: 69.2825, aliases: ['амир темур хиёбони', 'сквер', 'amir temur xiyoboni', 'amir temur hiyoboni'] },
+  { name: 'Мустакиллик Майдони', lat: 41.3114, lng: 69.2704, aliases: ['мустакиллик', 'мустакиллик майдони', 'mustaqillik', 'mustaqilliq maidoni', 'mustaqillik maydoni'] },
   { name: 'Пахтакор', lat: 41.3137, lng: 69.2591, aliases: ['пахтакор', 'paxtakor'] },
   { name: 'Дружба Народов', lat: 41.3091, lng: 69.2427, aliases: ['дружба народов', 'халклар дустлиги', 'xalqlar dostligi'] },
   { name: 'Миллий Бог', lat: 41.3019, lng: 69.2356, aliases: ['миллий бог', 'milliy bog'] },
@@ -598,8 +612,8 @@ export const TASHKENT_METRO_STATIONS = [
   { name: 'Шахристан', lat: 41.3536, lng: 69.2886, aliases: ['шахристан', 'хабиб абдуллаев', 'shahriston'] },
   { name: 'Бодомзор', lat: 41.3385, lng: 69.2852, aliases: ['бодомзор', 'бадамзар', 'bodomzor'] },
   { name: 'Минор', lat: 41.3282, lng: 69.2839, aliases: ['минор', 'minor'] },
-  { name: 'Абдулла Кодыри', lat: 41.3186, lng: 69.2833, aliases: ['абдулла кодыри', 'абдуллы кадыри', 'abdulla qodiriy'] },
-  { name: 'Юнус Раджаби', lat: 41.3132, lng: 69.2827, aliases: ['юнус раджаби', 'yunus rajabiy'] },
+  { name: 'Абдулла Кодыри', lat: 41.3186, lng: 69.2833, aliases: ['абдулла кодыри', 'абдуллы кадыри', 'abdulla qodiriy', 'abdulla qodirii'] },
+  { name: 'Юнус Раджаби', lat: 41.3132, lng: 69.2827, aliases: ['юнус раджаби', 'yunus rajabiy', 'yunus rajabi'] },
   { name: 'Минг Урик', lat: 41.2989, lng: 69.2775, aliases: ['минг урик', 'мингурик', 'ming orik'] },
   // Кольцевая (Халка) линия
   { name: 'Технопарк', lat: 41.2921, lng: 69.3235, aliases: ['технопарк', 'дустлик-2', 'texnopark'] },
@@ -711,6 +725,15 @@ const LANDMARK_COORDS = [
   { label: 'Водник', lat: 41.2135, lng: 69.3425, aliases: ['водник', 'vodnik'] },
   { label: 'Шота Руставели', lat: 41.2865, lng: 69.2595, aliases: ['шота руставели', 'руставели', 'rustaveli'] },
   { label: 'Мегапланет', lat: 41.3672, lng: 69.2912, aliases: ['мегапланет', 'мега планет', 'универсам', 'megaplanet'] },
+  {
+    label: 'ТК INDEX',
+    lat: 41.2015,
+    lng: 69.2335,
+    aliases: [
+      'ташкент индекс', 'тошкент индекс', 'tashkent index',
+      'тк index', 'торгового комплекса index', 'торговый комплекс index', 'index savdo majmuasi', 'тк индекс',
+    ],
+  },
   // Станции метро (добавляются автоматически)
   ...TASHKENT_METRO_STATIONS.map((s) => ({
     label: `м. ${s.name}`,
@@ -722,6 +745,55 @@ const LANDMARK_COORDS = [
   ...entry,
   patterns: compilePatterns(entry.aliases),
 }));
+
+const BORDER_TOLERANCE_METERS = 800;
+
+function distanceToSegmentMeters(lat, lng, aLng, aLat, bLng, bLat) {
+  const cosLat = Math.cos((lat * Math.PI) / 180);
+  const px = lng * cosLat;
+  const py = lat;
+  const ax = aLng * cosLat;
+  const ay = aLat;
+  const bx = bLng * cosLat;
+  const by = bLat;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  let t = lenSq > 0 ? ((px - ax) * dx + (py - ay) * dy) / lenSq : 0;
+  t = Math.max(0, Math.min(1, t));
+  return haversineMeters(lat, lng, ay + t * dy, (ax + t * dx) / cosLat);
+}
+
+function minDistanceToDistrictPolygonMeters(lat, lng, canonicalDistrict) {
+  let minDist = Infinity;
+  for (const feature of DISTRICTS_GEOJSON.features || []) {
+    if (normalizeDistrict(feature.properties?.name) !== canonicalDistrict) continue;
+    const geom = feature.geometry;
+    if (!geom) continue;
+    const polygons = geom.type === 'Polygon' ? [geom.coordinates] : geom.type === 'MultiPolygon' ? geom.coordinates : [];
+    for (const poly of polygons) {
+      for (const ring of poly) {
+        for (let i = 0; i < ring.length - 1; i++) {
+          const d = distanceToSegmentMeters(lat, lng, ring[i][0], ring[i][1], ring[i + 1][0], ring[i + 1][1]);
+          if (d < minDist) minDist = d;
+        }
+      }
+    }
+  }
+  return minDist;
+}
+
+/**
+ * Проверяет, что координаты согласованы с уже известным районом:
+ * попадают в его полигон либо лежат не дальше BORDER_TOLERANCE_METERS от границы.
+ */
+export function isCoordsConsistentWithDistrict(lat, lng, expectedDistrict) {
+  const canonicalExpected = normalizeDistrict(expectedDistrict);
+  if (!canonicalExpected) return true;
+  const actual = pointInTashkentPolygons(lat, lng) || detectByCoords(lat, lng);
+  if (!actual || actual === canonicalExpected) return true;
+  return minDistanceToDistrictPolygonMeters(lat, lng, canonicalExpected) <= BORDER_TOLERANCE_METERS;
+}
 
 /**
  * Определяет максимально точные координаты для пина на карте:
@@ -747,6 +819,7 @@ export function resolvePreciseCoords(listing = {}) {
     return { lat: nLat, lng: nLng, precision: 'exact', matchedLabel: null };
   }
 
+  const canonical = normalizeDistrict(listing.district);
   const fields = [
     listing.address || '',
     listing.title || '',
@@ -757,12 +830,14 @@ export function resolvePreciseCoords(listing = {}) {
     if (!hay) continue;
     for (const entry of LANDMARK_COORDS) {
       if (entry.patterns.some((re) => re.test(hay))) {
+        if (!isCoordsConsistentWithDistrict(entry.lat, entry.lng, canonical)) {
+          continue;
+        }
         return { lat: entry.lat, lng: entry.lng, precision: 'landmark', matchedLabel: entry.label };
       }
     }
   }
 
-  const canonical = normalizeDistrict(listing.district);
   const centroid = DISTRICT_CENTROIDS.find((c) => c.canonical === canonical);
   if (centroid) {
     return { lat: centroid.lat, lng: centroid.lng, precision: 'district', matchedLabel: null };
@@ -879,10 +954,15 @@ export async function resolvePreciseCoordsAsync(listing = {}, geocodeOptions = {
     return sync;
   }
 
-  const query = extractGeocodeQuery(listing);
-  if (query) {
+  const expectedDistrict = normalizeDistrict(listing.district);
+  const baseQuery = extractGeocodeQuery(listing);
+  if (baseQuery) {
+    const query =
+      expectedDistrict && !normalizeDistrict(baseQuery)
+        ? `${baseQuery}, ${expectedDistrict} район`
+        : baseQuery;
     const yandex = await geocodeWithYandex(query, geocodeOptions);
-    if (yandex) {
+    if (yandex && isCoordsConsistentWithDistrict(yandex.lat, yandex.lng, expectedDistrict)) {
       return {
         lat: yandex.lat,
         lng: yandex.lng,

@@ -344,6 +344,162 @@ export function extractRealtingDescription($) {
   return sanitizeRealtingDescription(description);
 }
 
+const REALTING_TASHKENT_DEFAULT_CENTER = { lat: 41.3123363, lng: 69.2787079 };
+
+function isValidUzbekistanCoords(lat, lng) {
+  return Number.isFinite(lat) && Number.isFinite(lng) && lat >= 39 && lat <= 43 && lng >= 67 && lng <= 72;
+}
+
+function isCityOnlyAddress(address) {
+  const cleaned = String(address || '').replace(/\s+/g, ' ').trim();
+  return !cleaned || /^(?:узбекистан\s*,\s*)?ташкент$/i.test(cleaned);
+}
+
+/**
+ * Извлекает координаты, зум, адрес карты, район и ближайшие станции метро
+ * со страницы объявления Realting, отсекая фейковый центр города (zoom <= 11
+ * или дефолтный центроид Ташкента без улицы/района).
+ */
+export function extractRealtingLocation($, html = '') {
+  let coords = null;
+  let zoom = null;
+
+  const ymapMatch = String(html || '').match(/LOCATION_YANDEX_MAP\s*=\s*(\{[^;]+\})/);
+  if (ymapMatch) {
+    try {
+      const parsed = JSON.parse(ymapMatch[1]);
+      if (Number.isFinite(Number(parsed?.zoom))) zoom = Number(parsed.zoom);
+      if (Array.isArray(parsed?.center) && parsed.center.length >= 2) {
+        const lng = Number(parsed.center[0]);
+        const lat = Number(parsed.center[1]);
+        if (isValidUzbekistanCoords(lat, lng)) coords = { lat, lng };
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+
+  if (!coords) {
+    const markerMatch = String(html || '').match(/singleMarker\(\[\s*['"]?(-?\d+(?:\.\d+)?)['"]?\s*,\s*['"]?(-?\d+(?:\.\d+)?)['"]?\s*\]\)/);
+    if (markerMatch) {
+      const lng = Number(markerMatch[1]);
+      const lat = Number(markerMatch[2]);
+      if (isValidUzbekistanCoords(lat, lng)) coords = { lat, lng };
+    }
+  }
+
+  if (!coords) {
+    const ldMatch = String(html || '').match(/"latitude"\s*:\s*(-?\d+(?:\.\d+)?)\s*,\s*"longitude"\s*:\s*(-?\d+(?:\.\d+)?)/);
+    if (ldMatch) {
+      const lat = Number(ldMatch[1]);
+      const lng = Number(ldMatch[2]);
+      if (isValidUzbekistanCoords(lat, lng)) coords = { lat, lng };
+    }
+  }
+
+  const mapAddress =
+    $('#blockMap .address').first().text().replace(/\s+/g, ' ').trim() ||
+    $('.address.mb-sm').first().text().replace(/\s+/g, ' ').trim() ||
+    '';
+
+  let locationDistrict = null;
+  const metros = [];
+
+  $('#blockAddress li .lh-small').each((_, el) => {
+    const label = $(el).children().eq(0).text().replace(/\s+/g, ' ').trim();
+    const val = $(el).children().eq(1).text().replace(/\s+/g, ' ').trim();
+    if (!val) return;
+    if (label === 'Район' && !locationDistrict) {
+      locationDistrict = val;
+    } else if (label === 'Метро') {
+      const distMatch = val.match(/\(~\s*(\d+(?:[.,]\d+)?)\s*(м|км)\)/i);
+      let distanceMeters = null;
+      if (distMatch) {
+        const num = Number(distMatch[1].replace(',', '.'));
+        distanceMeters = /^км$/i.test(distMatch[2]) ? Math.round(num * 1000) : Math.round(num);
+      }
+      const name = val.replace(/\s*\(~[^)]*\)\s*$/, '').trim();
+      if (name) metros.push({ name, distanceMeters, raw: val });
+    }
+  });
+
+  metros.sort((a, b) => (a.distanceMeters ?? Infinity) - (b.distanceMeters ?? Infinity));
+
+  const isDefaultCityCenter =
+    coords &&
+    Math.abs(coords.lat - REALTING_TASHKENT_DEFAULT_CENTER.lat) < 0.0005 &&
+    Math.abs(coords.lng - REALTING_TASHKENT_DEFAULT_CENTER.lng) < 0.0005;
+
+  const isCityPlaceholder =
+    (zoom !== null && zoom <= 11) ||
+    Boolean(isDefaultCityCenter && isCityOnlyAddress(mapAddress));
+
+  if (isCityPlaceholder) {
+    return {
+      coords: null,
+      zoom,
+      mapAddress,
+      isCityPlaceholder: true,
+      locationDistrict,
+      metros: [],
+      nearestMetro: null,
+      address: '',
+    };
+  }
+
+  const nearestMetro = metros[0] || null;
+  const addressParts = [];
+  if (mapAddress && !isCityOnlyAddress(mapAddress)) addressParts.push(mapAddress);
+  if (nearestMetro) addressParts.push(`метро ${nearestMetro.name}`);
+
+  return {
+    coords,
+    zoom,
+    mapAddress,
+    isCityPlaceholder: false,
+    locationDistrict,
+    metros,
+    nearestMetro,
+    address: addressParts.join(', '),
+  };
+}
+
+/**
+ * Извлекает параметры квартиры и здания со страницы Realting
+ * («Общая площадь», «Этаж», «Количество этажей», «Год сдачи» и т.п.).
+ */
+export function extractRealtingParams($) {
+  const lines = [];
+  const seenKeys = new Set();
+
+  $('.tags-block').each((_, block) => {
+    const $block = $(block);
+    if ($block.closest('#blockAddress').length > 0) return;
+    $block.find('li .lh-small').each((__, el) => {
+      const label = $(el).children().eq(0).text().replace(/\s+/g, ' ').trim();
+      const val = $(el).children().eq(1).text().replace(/\s+/g, ' ').trim();
+      if (!label || !val || /^цена за м/i.test(label)) return;
+      const keyNorm = label.toLowerCase();
+      if (seenKeys.has(keyNorm)) return;
+      seenKeys.add(keyNorm);
+      lines.push(`${label}: ${val}`);
+    });
+  });
+
+  const fallback = extractParamsFromHtml($);
+  if (fallback) {
+    for (const line of fallback.split('\n')) {
+      const key = line.split(':')[0]?.trim().toLowerCase();
+      if (key && !seenKeys.has(key)) {
+        seenKeys.add(key);
+        lines.push(line);
+      }
+    }
+  }
+
+  return lines.join('\n');
+}
+
 export async function fetchRealtingDetails(url) {
   const { data: html } = await getWithRetry(
     url,
@@ -385,17 +541,8 @@ export async function fetchRealtingDetails(url) {
   if (/Частный продавец/.test(pageText)) sellerType = 'owner';
   else if (/Агентство/.test(pageText)) sellerType = 'agent';
 
-  // Район — структурный блок "Местонахождение" (подтверждено вживую
-  // 11.08.2026, реальный HTML): список <li><div class="lh-small">
-  // <div class="fs-small color-dark">Район</div><div>ЗНАЧЕНИЕ</div>
-  // </div></li> внутри #blockAddress.
-  let locationDistrict = null;
-  $('#blockAddress li .lh-small').each((_, el) => {
-    const label = $(el).children().eq(0).text().trim();
-    if (label === 'Район') {
-      locationDistrict = $(el).children().eq(1).text().trim() || null;
-    }
-  });
+  const location = extractRealtingLocation($, html);
+  let locationDistrict = location.locationDistrict;
 
   // 20.08.2026: жалоба пользователя — район с Realting часто не
   // вытягивается. Структурный блок #blockAddress не всегда есть на
@@ -424,6 +571,7 @@ export async function fetchRealtingDetails(url) {
 
   const imageUrl = $('meta[property="og:image"]').attr('content') || null;
   const imageUrls = extractImageUrlsFromHtml($);
+  const paramsText = extractRealtingParams($);
 
   // См. marketSegment.js — ищем по всему тексту страницы, как и
   // sellerType чуть выше (тот же pageText, дополнительных запросов не
@@ -435,6 +583,11 @@ export async function fetchRealtingDetails(url) {
     sellerName: sellerName || null,
     sellerListingsUrl: null,
     imageUrl,
+    imageUrls,
+    coords: location.coords,
+    address: location.address,
+    metros: location.metros,
+    paramsText,
     sellerType,
     sellerNameLooksLikeAgent,
     locationDistrict,

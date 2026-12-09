@@ -300,3 +300,65 @@ test('geocodeWithYandex parses "lng lat", validates Tashkent polygons, and cache
   assert.equal(asyncRes.district, 'Юнусабадский');
   assert.equal(asyncRes.matchedLabel, 'ЖК Золотой Ключ');
 });
+
+test('block C-2 / С 2 does not teleport Yangihayot listing to Mirzo-Ulugbek Ц-2 and enforces district consistency', async () => {
+  clearYandexGeocodeCache();
+
+  const text = 'Блок "С 2" Торгового комплекса INDEX в Янгихаётском районе. Index savdo majmuasining C-2 blokida';
+  const resolved = resolvePreciseCoords({
+    title: 'Помещение в ТК INDEX',
+    description: text,
+    district: 'Янгихаётский',
+  });
+  assert.notEqual(resolved.matchedLabel, 'Ц-2');
+  assert.equal(resolved.precision, 'landmark');
+  assert.equal(resolved.matchedLabel, 'ТК INDEX');
+  assert.equal(detectByCoords(resolved.lat, resolved.lng), 'Янгихаётский');
+
+  // Даже если текст без INDEX содержит только "C-2", при district="Янгихаётский" ориентир Ц-2 (Мирзо-Улугбекский) пропускается
+  const onlyC2 = resolvePreciseCoords({
+    title: 'Коммерческое помещение на C-2',
+    district: 'Янгихаётский',
+  });
+  assert.notEqual(onlyC2.matchedLabel, 'Ц-2');
+  assert.equal(onlyC2.precision, 'district');
+  assert.equal(detectByCoords(onlyC2.lat, onlyC2.lng), 'Янгихаётский');
+
+  // Обычный "Ц-2" в Мирзо-Улугбекском районе по-прежнему работает
+  const realC2 = resolvePreciseCoords({
+    title: 'Квартира на Ц-2, 5 блок',
+    district: 'Мирзо-Улугбекский',
+  });
+  assert.equal(realC2.precision, 'landmark');
+  assert.equal(realC2.matchedLabel, 'Ц-2');
+
+  // resolvePreciseCoordsAsync отклоняет ответ Яндекса из другого района и добавляет нужный район в запрос
+  let requestedUrl = '';
+  const wrongDistrictFetch = async (url) => {
+    requestedUrl = url;
+    return {
+      ok: true,
+      json: async () => ({
+        response: {
+          GeoObjectCollection: {
+            featureMember: [
+              {
+                GeoObject: {
+                  name: 'Массив Ц-2',
+                  Point: { pos: '69.2905 41.3165' }, // Мирзо-Улугбекский район
+                },
+              },
+            ],
+          },
+        },
+      }),
+    };
+  };
+  const asyncFallback = await resolvePreciseCoordsAsync(
+    { title: 'Продаётся помещение', address: 'ул. Софдил 12', district: 'Янгихаётский' },
+    { apiKey: 'test-key', fetchImpl: wrongDistrictFetch }
+  );
+  assert.match(decodeURIComponent(requestedUrl), /Янгихаётский/);
+  assert.equal(asyncFallback.precision, 'district');
+  assert.equal(detectByCoords(asyncFallback.lat, asyncFallback.lng), 'Янгихаётский');
+});

@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as cheerio from 'cheerio';
-import { extractRealtingDescription, sanitizeRealtingDescription } from './scrapers/realting.js';
+import {
+  extractRealtingDescription,
+  extractRealtingLocation,
+  extractRealtingParams,
+  sanitizeRealtingDescription,
+} from './scrapers/realting.js';
+import { parseParams } from './postFormat.js';
+import { detectDistrict } from './districtDetector.js';
 
 test('sanitizeRealtingDescription clears cookie banner texts', () => {
   const cookieText =
@@ -50,4 +57,110 @@ test('extractRealtingDescription returns empty string when only cookie banner ex
   `;
   const $ = cheerio.load(html);
   assert.equal(extractRealtingDescription($), '');
+});
+
+test('extractRealtingLocation extracts coords, sorted metros, and resolves district for real address', () => {
+  const html = `
+    <html>
+      <head>
+        <script>var LOCATION_YANDEX_MAP={"center":[69.2825,41.3121],"zoom":15};</script>
+      </head>
+      <body>
+        <div id="blockAddress">
+          <ul>
+            <li><div class="lh-small"><div>Страна</div><div>Узбекистан</div></div></li>
+            <li><div class="lh-small"><div>Город</div><div>Ташкент</div></div></li>
+            <li><div class="lh-small"><div>Метро</div><div>Abdulla Qodirii (~ 900 м)</div></div></li>
+            <li><div class="lh-small"><div>Метро</div><div>Amir Temur Xiyoboni (~ 500 м)</div></div></li>
+            <li><div class="lh-small"><div>Метро</div><div>Mustaqilliq Maidoni (~ 800 м)</div></div></li>
+            <li><div class="lh-small"><div>Метро</div><div>Yunus Rajabiy (~ 500 м)</div></div></li>
+          </ul>
+        </div>
+        <div id="blockMap">
+          <div class="address mb-sm">Узбекистан, Ташкент, ул. Амира Темура, 15</div>
+        </div>
+      </body>
+    </html>
+  `;
+  const $ = cheerio.load(html);
+  const loc = extractRealtingLocation($, html);
+  assert.equal(loc.isCityPlaceholder, false);
+  assert.deepEqual(loc.coords, { lat: 41.3121, lng: 69.2825 });
+  assert.equal(loc.metros.length, 4);
+  assert.equal(loc.nearestMetro.name, 'Amir Temur Xiyoboni');
+  assert.equal(loc.nearestMetro.distanceMeters, 500);
+  assert.match(loc.address, /метро Amir Temur Xiyoboni/);
+  assert.equal(detectDistrict({ title: 'Квартира', address: loc.address }), 'Юнусабадский');
+  assert.equal(detectDistrict({ title: 'Квартира', address: 'метро Abdulla Qodirii' }), 'Юнусабадский');
+  assert.equal(detectDistrict({ title: 'Квартира', address: 'метро Mustaqilliq Maidoni' }), 'Юнусабадский');
+});
+
+test('extractRealtingLocation ignores default Tashkent city-center placeholder (zoom <= 11)', () => {
+  const html = `
+    <html>
+      <head>
+        <script>var LOCATION_YANDEX_MAP={"center":[69.2787079,41.3123363],"zoom":11};</script>
+      </head>
+      <body>
+        <div id="blockAddress">
+          <ul>
+            <li><div class="lh-small"><div>Страна</div><div>Узбекистан</div></div></li>
+            <li><div class="lh-small"><div>Город</div><div>Ташкент</div></div></li>
+            <li><div class="lh-small"><div>Метро</div><div>Amir Temur Xiyoboni (~ 500 м)</div></div></li>
+          </ul>
+        </div>
+        <div id="blockMap">
+          <div class="address mb-sm">Узбекистан, Ташкент</div>
+        </div>
+      </body>
+    </html>
+  `;
+  const $ = cheerio.load(html);
+  const loc = extractRealtingLocation($, html);
+  assert.equal(loc.isCityPlaceholder, true);
+  assert.equal(loc.coords, null);
+  assert.deepEqual(loc.metros, []);
+  assert.equal(loc.address, '');
+});
+
+test('extractRealtingParams extracts area, floor, floorsTotal, and yearBuilt for parseParams', () => {
+  const html = `
+    <html>
+      <body>
+        <div id="blockAddress">
+          <div class="tags-block">
+            <ul><li><div class="lh-small"><div>Город</div><div>Ташкент</div></div></li></ul>
+          </div>
+        </div>
+        <div class="tags-block">
+          <h3>Параметры квартиры</h3>
+          <ul>
+            <li><div class="lh-small"><div>Цена за м²</div><div>$1 000/м²</div></div></li>
+            <li><div class="lh-small"><div>Этаж</div><div>5</div></div></li>
+            <li><div class="lh-small"><div>Количество комнат</div><div>3</div></div></li>
+            <li><div class="lh-small"><div>Общая площадь</div><div>65 м²</div></div></li>
+          </ul>
+        </div>
+        <div class="tags-block">
+          <h3>Параметры здания</h3>
+          <ul>
+            <li><div class="lh-small"><div>Год сдачи</div><div>2018</div></div></li>
+            <li><div class="lh-small"><div>Количество этажей</div><div>5</div></div></li>
+          </ul>
+        </div>
+      </body>
+    </html>
+  `;
+  const $ = cheerio.load(html);
+  const paramsText = extractRealtingParams($);
+  assert.match(paramsText, /Общая площадь: 65 м²/);
+  assert.match(paramsText, /Этаж: 5/);
+  assert.match(paramsText, /Количество этажей: 5/);
+  assert.match(paramsText, /Год сдачи: 2018/);
+
+  const parsed = parseParams(paramsText);
+  assert.equal(parsed.area, 65);
+  assert.equal(parsed.floor, 5);
+  assert.equal(parsed.floorsTotal, 5);
+  assert.equal(parsed.rooms, 3);
 });
