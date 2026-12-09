@@ -11,6 +11,7 @@ import {
   extractPriceRangeFromText,
   extractLandmarkHint,
   translateUzDescription,
+  collectPhotos,
 } from './postFormat.js';
 
 test('parseRooms and parseArea handle RU and UZ formats', () => {
@@ -81,17 +82,19 @@ test('buildPostCaption formats clean scannable Telegram post within 1024 chars',
   });
 
   assert.ok(caption.length <= 1024);
-  assert.ok(caption.includes('🏷️ Продажа · 3-комн · 80 м²'));
-  assert.ok(caption.includes('💰 $119 600 ($1 495/м²)'));
-  assert.ok(caption.includes('🏠 5/16 эт. · новостройка · кирпичный · евроремонт · с мебелью · техника (кондиционер) · торг'));
+  assert.ok(caption.includes('<b>Продажа · 3-комн · 80 м² · 5/16 эт.</b>'));
+  assert.ok(caption.includes('<b>$119 600</b> · $1 495/м²'));
+  assert.ok(!caption.includes('сум'));
+  assert.ok(caption.includes('• Новостройка · кирпичный · евроремонт'));
+  assert.ok(caption.includes('• С мебелью · техника (кондиционер) · торг'));
   assert.ok(caption.includes('📍 Мирабадский · ЖК NRG Oybek · м. Ойбек'));
-  assert.ok(caption.includes('#продажа #квартира #3комн #Мирабадский'));
-  assert.ok(caption.includes('📝 Светлая квартира с евроремонтом'));
+  assert.ok(caption.includes('<blockquote expandable>Светлая квартира с евроремонтом'));
+  assert.ok(caption.includes('</blockquote>'));
   assert.ok(!caption.includes('https://olx.uz/spam'));
   assert.ok(!caption.includes('#хештег'));
-  assert.ok(caption.includes('👤 Азиз (собственник)'));
-  assert.ok(caption.includes('📞 +998 90 123 45 67'));
-  assert.ok(caption.includes('🔗 https://www.olx.uz/d/obyavlenie/123.html'));
+  assert.ok(caption.includes('👤 Азиз (собственник) · 📞 +998 90 123 45 67 · <a href="https://www.olx.uz/d/obyavlenie/123.html">OLX</a>'));
+  assert.ok(caption.endsWith('#продажа #3комн #Мирабадский'));
+  assert.ok(!caption.includes('#квартира'));
 });
 
 test('cleanDescription strips cookie banner and Realting boilerplate', () => {
@@ -137,12 +140,13 @@ test('buildPostCaption formats Uzbek student rent listing with price range, Mo\'
     url: 'https://olx.uz/d/obyavlenie/student.html',
   });
 
-  assert.ok(caption.includes('🔑 Аренда · Койко-место (для студенток)'));
-  assert.ok(!caption.includes('🔑 Аренда · Дом'));
-  assert.ok(caption.includes('💰 от 750 тыс. до 1 млн сум'));
+  assert.ok(caption.includes('<b>Аренда · Койко-место (для студенток)</b>'));
+  assert.ok(!caption.includes('Аренда · Дом'));
+  assert.ok(caption.includes('<b>от 750 тыс. до 1 млн сум</b>'));
   assert.ok(caption.includes('📍 Чиланзарский · Nizomiy universiteti'));
-  assert.ok(caption.includes('#аренда #подселение #Чиланзарский'));
-  assert.ok(caption.includes('📝 есть свободные места'));
+  assert.ok(caption.includes('<blockquote expandable>'));
+  assert.ok(caption.includes('есть свободные места'));
+  assert.ok(caption.endsWith('#аренда #подселение #Чиланзарский'));
   assert.ok(caption.length <= 1024);
 });
 
@@ -167,4 +171,76 @@ test('cleanDescription normalizes ALL CAPS, removes decorative spam, and falls b
     raw_text: denseUz,
   });
   assert.ok(summary.startsWith('Продаётся 3-комн. квартира. Локация: Юнусабадский.'));
+});
+
+test('buildPostCaption renders rooms for houses, escapes HTML, deduplicates seller tautology, and respects 1024 limit', () => {
+  const houseCaption = buildPostCaption({
+    source: 'joymee',
+    deal_type: 'sale',
+    property_type: 'house',
+    price_value: 1817000000,
+    price_currency: 'UZS',
+    area: 120,
+    district: 'Юнусабадский',
+    title: 'Uy sotiladi',
+    raw_text: '6 xona, 2 qavatli, ремонт отличное,ремонтом,мебелью <script>alert(1)</script> & тепло.',
+    seller_name: 'владелец',
+    label_kind: 'owner',
+    url: 'https://joymee.uz/ru/announcements/481033?a=1&b=2',
+  });
+
+  assert.ok(houseCaption.includes('<b>Продажа · Дом · 6-комн · 120 м²'));
+  assert.match(houseCaption, /<i>\([^)]+сум\)<\/i>/);
+  assert.ok(houseCaption.includes('&lt;script&gt;alert(1)&lt;/script&gt; &amp; тепло.'));
+  assert.ok(houseCaption.includes('ремонтом, мебелью'));
+  assert.ok(houseCaption.includes('👤 Собственник · <a href="https://joymee.uz/ru/announcements/481033?a=1&amp;b=2">Joymee</a>'));
+  assert.ok(!houseCaption.includes('владелец (собственник)'));
+  assert.ok(houseCaption.endsWith('#продажа #дом #6комн #Юнусабадский'));
+
+  const dupSellerCaption = buildPostCaption({
+    source: 'olx',
+    deal_type: 'rent',
+    property_type: 'apartment',
+    rooms: 2,
+    price_value: 600,
+    price_currency: 'USD',
+    seller_name: 'Продавец Продавец',
+    label_kind: 'owner',
+    url: 'https://olx.uz/d/1.html',
+  });
+  assert.ok(dupSellerCaption.includes('👤 Собственник · <a href="https://olx.uz/d/1.html">OLX</a>'));
+
+  const longDesc = Array.from({ length: 80 }, () => 'Большая & уютная <квартира> рядом с парком и метро.').join(' ');
+  const longCaption = buildPostCaption({
+    source: 'realting',
+    deal_type: 'sale',
+    property_type: 'apartment',
+    rooms: 3,
+    area: 72,
+    price_value: 143081,
+    price_currency: 'USD',
+    district: 'Юнусабадский',
+    seller_name: 'Tim Kim',
+    label_kind: 'owner',
+    raw_text: longDesc,
+    url: 'https://realting.uz/property/123',
+  });
+  assert.ok(longCaption.length <= 1024);
+  assert.ok(longCaption.includes('<blockquote expandable>'));
+  assert.ok(longCaption.includes('</blockquote>'));
+  assert.ok(longCaption.includes('👤 Tim Kim (собственник) · <a href="https://realting.uz/property/123">Realting</a>'));
+});
+
+test('collectPhotos deduplicates OLX resize and query variants keeping highest resolution', () => {
+  const photos = collectPhotos({
+    image_url: 'https://ireland.apollo.olxcdn.com/v1/files/abc123/image;s=644x461',
+    image_urls: [
+      'https://ireland.apollo.olxcdn.com/v1/files/abc123/image;s=1000x700?v=2',
+      'https://ireland.apollo.olxcdn.com/v1/files/def456/image;s=644x461',
+      'http://www.ireland.apollo.olxcdn.com/v1/files/def456/image;s=1000x700',
+    ],
+  });
+  assert.equal(photos.length, 2);
+  assert.ok(photos[0].includes('abc123'));
+  assert.ok(photos[1].includes('def456'));
 });

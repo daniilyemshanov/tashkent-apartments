@@ -230,7 +230,7 @@ async function sendListingCard(targetChatId, listing, { message, buttons }, extr
  * после него идёт сообщение-карта района с кнопками.
  */
 async function sendListingPost(targetChatId, listing, extraOpts, buttons) {
-  const caption = trimToCaption(buildPostCaption(listing));
+  const caption = buildPostCaption(listing);
   const photos = await cleanPhotos(collectPhotos(listing)); // OLX: срезан водяной знак
   const albumIds = [];
   let sentAsPhoto = false;
@@ -239,7 +239,12 @@ async function sendListingPost(targetChatId, listing, extraOpts, buttons) {
     try {
       const sentList = await bot.sendMediaGroup(
         targetChatId,
-        photos.map((url, i) => ({ type: 'photo', media: url, fileOptions: JPG, ...(i === 0 ? { caption } : {}) })),
+        photos.map((url, i) => ({
+          type: 'photo',
+          media: url,
+          fileOptions: JPG,
+          ...(i === 0 ? { caption, parse_mode: 'HTML' } : {}),
+        })),
         extraOpts
       );
       sentList.forEach((m) => albumIds.push(m.message_id));
@@ -253,7 +258,7 @@ async function sendListingPost(targetChatId, listing, extraOpts, buttons) {
   if (!albumIds.length) {
     for (const url of photos.slice(0, 3)) {
       try {
-        const sent = await bot.sendPhoto(targetChatId, url, { caption, ...extraOpts }, JPG);
+        const sent = await bot.sendPhoto(targetChatId, url, { caption, parse_mode: 'HTML', ...extraOpts }, JPG);
         albumIds.push(sent.message_id);
         sentAsPhoto = true;
         break;
@@ -264,7 +269,11 @@ async function sendListingPost(targetChatId, listing, extraOpts, buttons) {
   }
 
   if (!albumIds.length) {
-    const sent = await bot.sendMessage(targetChatId, caption, { disable_web_page_preview: true, ...extraOpts });
+    const sent = await bot.sendMessage(targetChatId, caption, {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      ...extraOpts,
+    });
     albumIds.push(sent.message_id);
   }
 
@@ -498,8 +507,10 @@ export async function editNotifiedMessageText(listing) {
   // пробуем оба варианта редактирования вместо одного.
   const looksLikePhotoMessage = (err) => /no text in the message|message can't be edited|there is no caption/i.test(err.message);
 
+  const editOpts = POST_STYLE ? { ...target, parse_mode: 'HTML' } : target;
+
   try {
-    await bot.editMessageText(message, target);
+    await bot.editMessageText(message, editOpts);
     return true;
   } catch (err) {
     if (isNotModified(err)) return true;
@@ -510,7 +521,7 @@ export async function editNotifiedMessageText(listing) {
   }
 
   try {
-    await bot.editMessageCaption(trimToCaption(message), target);
+    await bot.editMessageCaption(POST_STYLE ? message : trimToCaption(message), editOpts);
     return true;
   } catch (err) {
     if (isNotModified(err)) return true;

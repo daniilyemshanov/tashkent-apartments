@@ -30,6 +30,15 @@ export const MAX_PHOTOS = 10; // лимит Telegram на один альбом
  * "1/5 этаж", "этаж 1/5", "этаж: 1 из 5", "1 этаж из 5", "1/5 эт.",
  * "1-этаж 5-этажного дома", "1-qavat 5-qavatli" → { floor, floorsTotal }.
  */
+export function parseRooms(...texts) {
+  const text = texts.filter(Boolean).join(' \n ');
+  if (!text) return null;
+  const m = text.match(/(?:^|[^\d.])(\d{1,2})\s*-?\s*(?:комн\w*|х?\s*комн|xona\w*|хона\w*)(?=$|[^а-яёa-z0-9])/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return n >= 1 && n <= 20 ? n : null;
+}
+
 export function parseFloors(...texts) {
   const text = texts.filter(Boolean).join(' \n ');
   if (!text) return { floor: null, floorsTotal: null, rooms: null };
@@ -570,6 +579,8 @@ export function cleanDescription(listing) {
     .replace(/\s{2,}/g, ' ')
     // Остатки фраз после вырезанного телефона ("Звоните по телефону .")
     .replace(/(?:звоните|звонить|позвоните|тел(?:ефон)?\.?|по\s+телефону|whatsapp|telegram|tel)(?:\s+(?:по\s+телефону|по\s+номеру))?\s*[:\-–]?\s*(?=[.,;!]|$)/gi, ' ')
+    .replace(/([А-Яа-яЁёA-Za-z]),([А-Яа-яЁёA-Za-z])/g, '$1, $2')
+    .replace(/([А-Яа-яЁёA-Za-z]{2,})\.([А-Яа-яЁёA-Za-z]{2,})/g, '$1. $2')
     .replace(/\s+([.,;!])/g, '$1')
     .replace(/([.,;!])(?:\s*[.,;!])+/g, '$1')
     .replace(/^[,;:\-–.\s]+/, '')
@@ -591,10 +602,54 @@ function fitDescription(text, budget) {
   return `${(space > budget * 0.5 ? cut.slice(0, space) : cut).replace(/[,;:\-–\s]+$/, '')}…`;
 }
 
-/**
- * Подпись поста. Только обычный текст (без parse_mode) — в ссылках
- * бывают & и _, которые ломают Markdown/HTML-разметку.
- */
+export function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function sourceDisplayName(listing) {
+  const src = String(listing?.source || '').toLowerCase();
+  if (src === 'olx' || /olx\.uz/i.test(listing?.url || '')) return 'OLX';
+  if (src === 'realting' || /realting\.uz/i.test(listing?.url || '')) return 'Realting';
+  if (src === 'uybor' || /uybor\.uz/i.test(listing?.url || '')) return 'Uybor';
+  if (src === 'joymee' || /joymee\.uz/i.test(listing?.url || '')) return 'Joymee';
+  if (src === 'domtut' || /domtut\.uz/i.test(listing?.url || '')) return 'Domtut';
+  return 'Источник';
+}
+
+const GENERIC_SELLER_WORDS_RE = /^(?:владелец|собственник|продавец|хозяин|owner|ega|частник|частное\s+лицо)$/i;
+
+export function formatSellerLabel(sellerName, labelKind) {
+  const raw = String(sellerName || '').replace(/\s+/g, ' ').trim();
+  const words = raw ? raw.split(' ') : [];
+  const deduped = [];
+  for (const w of words) {
+    if (!deduped.length || deduped[deduped.length - 1].toLowerCase() !== w.toLowerCase()) {
+      deduped.push(w);
+    }
+  }
+  const cleaned = deduped.join(' ');
+  const allGeneric =
+    cleaned &&
+    cleaned
+      .split(/[\s,./-]+/)
+      .filter(Boolean)
+      .every((part) => GENERIC_SELLER_WORDS_RE.test(part));
+
+  if (!cleaned || allGeneric) {
+    return labelKind === 'owner' ? 'Собственник' : cleaned || 'Продавец';
+  }
+  return labelKind === 'owner' ? `${cleaned} (собственник)` : cleaned;
+}
+
+function capitalizeFirst(str) {
+  if (!str) return '';
+  return str.charAt(0).toUpperCase() + str.slice(1);
+}
+
 /** Приводит телефон к виду +998 99 123 45 67 (OLX отдаёт кривые "+99 891 9593377"). */
 export function formatPhone(phone) {
   const digits = String(phone || '').replace(/\D/g, '');
@@ -603,13 +658,32 @@ export function formatPhone(phone) {
   return `+998 ${n.slice(0, 2)} ${n.slice(2, 5)} ${n.slice(5, 7)} ${n.slice(7, 9)}`;
 }
 
+function fitHtmlBlockquoteDescription(rawDesc, budget) {
+  if (!rawDesc || budget < 60) return '';
+  const openTag = '<blockquote expandable>';
+  const closeTag = '</blockquote>';
+  const maxInner = budget - openTag.length - closeTag.length;
+  if (maxInner < 40) return '';
+
+  let candidate = fitDescription(rawDesc, maxInner);
+  while (candidate && escapeHtml(candidate).length > maxInner) {
+    const nextLen = Math.max(20, Math.floor(candidate.length * 0.85));
+    if (nextLen >= candidate.length) break;
+    candidate = fitDescription(rawDesc, nextLen);
+  }
+  if (!candidate) return '';
+  const escaped = escapeHtml(candidate);
+  if (escaped.length > maxInner) return '';
+  return `${openTag}${escaped}${closeTag}`;
+}
+
 export function buildPostCaption(listing) {
   const combinedText = `${listing.title || ''}\n${listing.raw_text || ''}`;
   const fromText = parseFloors(listing.title, listing.raw_text);
   const fromParams = parseParams(listing.params_text);
   const floor = fromParams.floor ?? fromText.floor;
   const floorsTotal = fromParams.floorsTotal ?? fromText.floorsTotal;
-  const rooms = listing.rooms ?? fromParams.rooms ?? fromText.rooms ?? null;
+  const rooms = listing.rooms ?? fromParams.rooms ?? fromText.rooms ?? parseRooms(listing.title, listing.raw_text) ?? null;
   const areaValue = listing.area ?? fromParams.area;
   const areaNum = areaValue ? Number(areaValue) : null;
   const areaStr = areaNum && Number.isFinite(areaNum)
@@ -620,8 +694,8 @@ export function buildPostCaption(listing) {
   const priceRange = extractPriceRangeFromText(combinedText);
   const landmarkHint = extractLandmarkHint(combinedText);
 
-  // 1. Заголовок и цена
-  const dealLabel = listing.deal_type === 'sale' ? '🏷️ Продажа' : listing.deal_type === 'rent' ? '🔑 Аренда' : '🏠 Объявление';
+  // 1. Первая строка (жирная): Продажа · 3-комн · 72 м² · 3/4 эт.
+  const dealLabel = listing.deal_type === 'sale' ? 'Продажа' : listing.deal_type === 'rent' ? 'Аренда' : 'Объявление';
   const typeLabel = rentInfo.isBedspace
     ? `Койко-место${rentInfo.audience ? ` (${rentInfo.audience})` : ''}`
     : listing.property_type === 'house'
@@ -629,41 +703,6 @@ export function buildPostCaption(listing) {
       : listing.property_type === 'commercial'
         ? 'Коммерция'
         : null;
-  const headerParts = [dealLabel, typeLabel, rooms ? `${rooms}-комн` : null, areaStr].filter(Boolean);
-
-  let priceLine;
-  const published = formatPublished(listing.published_at);
-  if (priceRange) {
-    priceLine =
-      `💰 ${priceRange.label}` +
-      (priceRange.usdLabel ? ` (${priceRange.usdLabel})` : '') +
-      (published ? ` · ${published}` : '');
-  } else {
-    let priceText = formatPrice(listing);
-    const extrasPrice = [];
-    if (listing.price_currency === 'UZS') {
-      const usd = toUsdApprox(listing.price_value, 'UZS');
-      if (usd) extrasPrice.push(`≈ $${spaced(usd)}`);
-      if (listing.price_value) priceText = `${formatUzsShort(Number(listing.price_value))} сум`;
-    } else if (listing.price_currency === 'USD' && listing.price_value) {
-      priceText = `$${spaced(Number(listing.price_value))}`;
-    }
-    const perSqmRaw =
-      listing.price_per_sqm ||
-      (listing.deal_type === 'sale' && listing.price_value && areaNum ? Number(listing.price_value) / areaNum : null);
-    if (listing.deal_type === 'sale' && perSqmRaw && listing.price_currency) {
-      const perSqmUsd = toUsdApprox(Number(perSqmRaw), listing.price_currency);
-      if (perSqmUsd && Number.isFinite(perSqmUsd)) extrasPrice.push(`$${spaced(perSqmUsd)}/м²`);
-    }
-    priceLine =
-      `💰 ${priceText}` +
-      (extrasPrice.length ? ` (${extrasPrice.join(' · ')})` : '') +
-      (published ? ` · ${published}` : '');
-  }
-
-  const lines = [headerParts.join(' · '), priceLine];
-
-  // 2. Компактная строка параметров квартиры (только заполненные поля)
   const floorPart =
     floor && floorsTotal
       ? `${floor}/${floorsTotal} эт.`
@@ -672,18 +711,45 @@ export function buildPostCaption(listing) {
         : floorsTotal
           ? `${floorsTotal}-эт. дом`
           : null;
-  const subAreas = [];
-  if (fromParams.livingArea) subAreas.push(`жилая ${fromParams.livingArea} м²`);
-  if (fromParams.kitchenArea) subAreas.push(`кухня ${fromParams.kitchenArea} м²`);
-  const specParts = [
-    floorPart,
-    subAreas.length ? subAreas.join(', ') : null,
-    !rentInfo.isBedspace && rentInfo.audience ? rentInfo.audience : null,
-    ...extractCompactSpecs(listing),
-  ].filter(Boolean);
-  if (specParts.length) lines.push(`🏠 ${specParts.join(' · ')}`);
+  const headerParts = [dealLabel, typeLabel, rooms ? `${rooms}-комн` : null, areaStr, floorPart].filter(Boolean);
+  const headerLine = `<b>${escapeHtml(headerParts.join(' · '))}</b>`;
 
-  // 3. Локация и хештеги
+  // 2. Цена (жирные доллары вперёд; сумы курсивом только если исходная цена была в сумах)
+  let priceLine;
+  const isPerUnitPrice = /\/\s*(?:м²|м2|кв\.?\s*м|сотка|сот)/i.test(String(listing.price || ''));
+  if (priceRange) {
+    const usdPart = priceRange.usdLabel ? ` <i>(${escapeHtml(priceRange.usdLabel)})</i>` : '';
+    priceLine = `<b>${escapeHtml(priceRange.label)}</b>${usdPart}`;
+  } else if (listing.price_currency === 'UZS' && listing.price_value) {
+    const usd = toUsdApprox(listing.price_value, 'UZS');
+    const uzsShort = `${formatUzsShort(Number(listing.price_value))} сум`;
+    const perSqmRaw =
+      listing.price_per_sqm ||
+      (listing.deal_type === 'sale' && !isPerUnitPrice && areaNum ? Number(listing.price_value) / areaNum : null);
+    const perSqmUsd = listing.deal_type === 'sale' && perSqmRaw ? toUsdApprox(Number(perSqmRaw), 'UZS') : null;
+    if (usd) {
+      const sqmStr = perSqmUsd ? ` · $${spaced(perSqmUsd)}/м²` : '';
+      priceLine = `<b>$${spaced(usd)}</b>${sqmStr} <i>(${escapeHtml(uzsShort)})</i>`;
+    } else {
+      priceLine = `<b>${escapeHtml(uzsShort)}</b>`;
+    }
+  } else if (listing.price_currency === 'USD' && listing.price_value) {
+    const usdStr = `$${spaced(Number(listing.price_value))}${isPerUnitPrice ? '/м²' : ''}`;
+    const perSqmRaw =
+      listing.price_per_sqm ||
+      (listing.deal_type === 'sale' && !isPerUnitPrice && areaNum ? Number(listing.price_value) / areaNum : null);
+    const sqmStr =
+      !isPerUnitPrice && listing.deal_type === 'sale' && perSqmRaw && Number.isFinite(Number(perSqmRaw))
+        ? ` · $${spaced(Math.round(Number(perSqmRaw)))}/м²`
+        : '';
+    priceLine = `<b>${escapeHtml(usdStr)}</b>${escapeHtml(sqmStr)}`;
+  } else {
+    priceLine = `<b>${escapeHtml(formatPrice(listing))}</b>`;
+  }
+
+  const lines = [headerLine, priceLine];
+
+  // 3. Локация
   const precise = resolvePreciseCoords(listing);
   const metro = precise && precise.precision !== 'district' ? findNearestMetro(precise.lat, precise.lng) : null;
   const locParts = [listing.district || null];
@@ -695,7 +761,36 @@ export function buildPostCaption(listing) {
     locParts.push(`м. ${metro.name} (${metro.distanceMeters} м)`);
   }
   const locLine = locParts.filter(Boolean).join(' · ');
-  if (locLine) lines.push(`📍 ${locLine}`);
+  if (locLine) lines.push(`📍 ${escapeHtml(locLine)}`);
+
+  // 4. Компактные характеристики (1–2 буллита)
+  const subAreas = [];
+  if (fromParams.livingArea) subAreas.push(`жилая ${fromParams.livingArea} м²`);
+  if (fromParams.kitchenArea) subAreas.push(`кухня ${fromParams.kitchenArea} м²`);
+  const allSpecs = extractCompactSpecs(listing);
+  const group1 = [];
+  const group2 = [];
+  for (const s of allSpecs) {
+    if (/^(?:новостройка|вторичка|кирпич|монолит|панель|газоблок|дизайнерск|евроремонт|требует|черновая|косметика|с ремонтом)/i.test(s)) {
+      group1.push(s);
+    } else {
+      group2.push(s);
+    }
+  }
+  if (subAreas.length) group1.push(...subAreas);
+  if (!rentInfo.isBedspace && rentInfo.audience) group2.unshift(rentInfo.audience);
+  if (group1.length) lines.push(`• ${escapeHtml(capitalizeFirst(group1.join(' · ')))}`);
+  if (group2.length) lines.push(`• ${escapeHtml(capitalizeFirst(group2.join(' · ')))}`);
+
+  // 5. Подвал в одну строку и хэштеги в самый низ
+  const sellerDisplay = formatSellerLabel(listing.seller_name, listing.label_kind);
+  const footerParts = [`👤 ${escapeHtml(sellerDisplay)}`];
+  const phoneFormatted = listing.phone ? formatPhone(listing.phone) : null;
+  if (phoneFormatted) footerParts.push(`📞 ${escapeHtml(phoneFormatted)}`);
+  if (listing.url) {
+    footerParts.push(`<a href="${escapeHtml(listing.url)}">${sourceDisplayName(listing)}</a>`);
+  }
+  const footerLine = footerParts.join(' · ');
 
   const tags = [
     listing.deal_type === 'sale' ? '#продажа' : listing.deal_type === 'rent' ? '#аренда' : null,
@@ -705,32 +800,23 @@ export function buildPostCaption(listing) {
         ? '#дом'
         : listing.property_type === 'commercial'
           ? '#коммерция'
-          : '#квартира',
+          : null,
     rooms ? toHashtag(`${rooms}комн`) : null,
     listing.district ? toHashtag(listing.district) : null,
   ]
     .filter(Boolean)
     .join(' ');
-  if (tags) lines.push(tags);
 
-  // 4. Контакт и ссылка
-  const tail = [];
-  if (listing.seller_name) {
-    const ownerTag = listing.label_kind === 'owner' ? ' (собственник)' : '';
-    tail.push(`👤 ${listing.seller_name}${ownerTag}`);
-  } else if (listing.label_kind === 'owner') {
-    tail.push('👤 Собственник');
-  }
-  if (listing.phone) tail.push(`📞 ${formatPhone(listing.phone)}`);
-  if (listing.url) tail.push(`🔗 ${listing.url}`);
+  const tail = [footerLine];
+  if (tags) tail.push(tags);
 
-  // 5. Описание (перевод частых UZ-фраз + абзацы + обрезка по границе слова/предложения)
-  const fixedLength = [...lines, ...tail].join('\n').length + 6;
+  // 6. Описание в сворачиваемой цитате <blockquote expandable> с учётом лимита 1024 символа
+  const fixedLength = [...lines, ...tail].join('\n').length + 2;
   const translatedDesc = translateUzDescription(cleanDescription(listing), listing);
-  const description = formatDescriptionParagraphs(fitDescription(translatedDesc, CAPTION_LIMIT - fixedLength));
-  if (description) lines.push('', `📝 ${description}`);
-  lines.push('');
+  const formattedDesc = formatDescriptionParagraphs(translatedDesc);
+  const quoteBlock = fitHtmlBlockquoteDescription(formattedDesc, CAPTION_LIMIT - fixedLength);
 
+  if (quoteBlock) lines.push(quoteBlock);
   return [...lines, ...tail].join('\n');
 }
 
@@ -766,20 +852,58 @@ export function upgradePhotoUrl(rawUrl) {
   return url;
 }
 
+/** Канонический ключ фото без параметров ресайза, query и протокола. */
+export function canonicalPhotoKey(rawUrl) {
+  if (typeof rawUrl !== 'string') return '';
+  let str = rawUrl.trim();
+  if (str.startsWith('//')) str = `https:${str}`;
+  try {
+    const u = new URL(str);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const path = u.pathname
+      .replace(/;s=\d+x\d+/gi, '')
+      .replace(/\/resize\/\d+x\d+\//gi, '/')
+      .replace(/\/+$/, '');
+    return `${host}${path}`;
+  } catch {
+    return str
+      .replace(/^https?:\/\/(?:www\.)?/i, '')
+      .replace(/;s=\d+x\d+/gi, '')
+      .replace(/\/resize\/\d+x\d+\//gi, '/')
+      .replace(/[?#].*$/, '');
+  }
+}
+
+function estimatePhotoResolution(rawUrl) {
+  const m = String(rawUrl || '').match(/(?:;s=|\/resize\/|_)(\d{2,5})x(\d{2,5})/i);
+  if (m) return Number(m[1]) * Number(m[2]);
+  const w = String(rawUrl || '').match(/[?&](?:w|width)=(\d{2,5})/i);
+  return w ? Number(w[1]) : 0;
+}
+
+function pushUniquePhoto(byKey, rawUrl) {
+  const upgraded = upgradePhotoUrl(rawUrl);
+  if (!upgraded || isJunkPhotoUrl(upgraded)) return;
+  const key = canonicalPhotoKey(upgraded);
+  if (!key) return;
+  const score = estimatePhotoResolution(rawUrl);
+  const prev = byKey.get(key);
+  if (!prev || score > prev.score) {
+    byKey.set(key, { url: upgraded, score });
+  }
+}
+
 /**
  * Список фото для альбома: сначала image_url, затем image_urls;
- * расширяет превью до полного размера, отсеивает заглушки и дубли, максимум 10.
+ * расширяет превью до полного размера, дедуплицирует по каноническому пути, максимум 10.
  */
 export function collectPhotos(listing) {
-  const list = [];
-  const push = (u) => {
-    const upgraded = upgradePhotoUrl(u);
-    if (!upgraded || isJunkPhotoUrl(upgraded)) return;
-    if (!list.includes(upgraded)) list.push(upgraded);
-  };
-  if (listing?.image_url) push(listing.image_url);
-  if (Array.isArray(listing?.image_urls)) listing.image_urls.forEach(push);
-  return list.slice(0, MAX_PHOTOS);
+  const byKey = new Map();
+  if (listing?.image_url) pushUniquePhoto(byKey, listing.image_url);
+  if (Array.isArray(listing?.image_urls)) {
+    listing.image_urls.forEach((u) => pushUniquePhoto(byKey, u));
+  }
+  return Array.from(byKey.values(), (v) => v.url).slice(0, MAX_PHOTOS);
 }
 
 /**
@@ -787,12 +911,8 @@ export function collectPhotos(listing) {
  * image (строка или массив), og:image, и картинки галереи.
  */
 export function extractImageUrlsFromHtml($, { extraSelectors = [] } = {}) {
-  const found = [];
-  const add = (u) => {
-    const upgraded = upgradePhotoUrl(u);
-    if (!upgraded || isJunkPhotoUrl(upgraded)) return;
-    if (!found.includes(upgraded)) found.push(upgraded);
-  };
+  const byKey = new Map();
+  const add = (u) => pushUniquePhoto(byKey, u);
 
   add($('meta[property="og:image"]').attr('content'));
 
@@ -817,5 +937,5 @@ export function extractImageUrlsFromHtml($, { extraSelectors = [] } = {}) {
     });
   }
 
-  return found.slice(0, MAX_PHOTOS);
+  return Array.from(byKey.values(), (v) => v.url).slice(0, MAX_PHOTOS);
 }

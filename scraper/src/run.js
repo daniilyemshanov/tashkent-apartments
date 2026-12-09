@@ -683,7 +683,8 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
 
     // Числовая цена + валюта — нужны, чтобы бот мог фильтровать по
     // диапазону цены (price остаётся текстом для отображения как есть).
-    const { value: priceValue, currency: priceCurrency } = listPrice;
+    const effectiveListPrice = parsePrice(item.price);
+    const { value: priceValue, currency: priceCurrency, perUnit: pricePerUnit } = effectiveListPrice;
 
     // Площадь/комнаты — раньше это давала ТОЛЬКО ИИ-классификация
     // (сейчас отключена, classification.rooms/area всегда null не
@@ -760,7 +761,13 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
     }
 
     const rawPricePerSqm =
-      priceValue && area ? Math.round((priceValue / area) * 100) / 100 : null;
+      pricePerUnit === 'sqm'
+        ? priceValue
+        : pricePerUnit
+          ? null
+          : priceValue && area
+            ? Math.round((priceValue / area) * 100) / 100
+            : null;
     const pricePerSqm =
       rawPricePerSqm && isPlausiblePricePerSqm(rawPricePerSqm, priceCurrency, dealType)
         ? rawPricePerSqm

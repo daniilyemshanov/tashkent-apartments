@@ -22,19 +22,47 @@
 const USD_MARKERS = /\$|[yу]\.?\s?[eе]\.?|\busd\b/i;
 const UZS_MARKERS = /сум|so'?m|\buzs\b/i;
 
+function detectPerUnit(text) {
+  if (/\/\s*(?:м²|м2|кв\.?\s*м)/i.test(text)) return 'sqm';
+  if (/\/\s*(?:сотка|сотки|соток|сот\.?)/i.test(text)) return 'sotka';
+  return null;
+}
+
+function parseScaledNumber(text) {
+  const scaleMatch = text.match(/(?:^|[^а-яёa-z])(млрд|млн|тыс|mlrd|mln|ming)(?=$|[^а-яёa-z])/i);
+  const multiplier = scaleMatch
+    ? /^(?:млрд|mlrd)$/i.test(scaleMatch[1])
+      ? 1_000_000_000
+      : /^(?:млн|mln)$/i.test(scaleMatch[1])
+        ? 1_000_000
+        : 1_000
+    : 1;
+
+  if (multiplier > 1) {
+    const numMatch = text.match(/(\d+(?:[\s\u00A0]\d{3})*(?:[.,]\d+)?)/);
+    if (numMatch) {
+      const normalized = numMatch[1].replace(/[\s\u00A0]/g, '').replace(',', '.');
+      const num = Number(normalized);
+      if (Number.isFinite(num) && num > 0) return Math.round(num * multiplier);
+    }
+  }
+
+  const digits = text.match(/\d+/g);
+  if (!digits || digits.length === 0) return null;
+  const value = Number(digits.join(''));
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
 /**
  * @param {string} rawPrice текст цены, как есть у скрапера
- * @returns {{ value: number|null, currency: 'USD'|'UZS'|null }}
+ * @returns {{ value: number|null, currency: 'USD'|'UZS'|null, perUnit: 'sqm'|'sotka'|null }}
  */
 export function parsePrice(rawPrice) {
-  if (!rawPrice) return { value: null, currency: null };
+  if (!rawPrice) return { value: null, currency: null, perUnit: null };
 
   const text = String(rawPrice);
-  const digits = text.match(/\d+/g);
-  if (!digits || digits.length === 0) return { value: null, currency: null };
-
-  const value = Number(digits.join(''));
-  if (!Number.isFinite(value) || value <= 0) return { value: null, currency: null };
+  const value = parseScaledNumber(text);
+  if (!value) return { value: null, currency: null, perUnit: null };
 
   let currency = null;
   if (USD_MARKERS.test(text)) currency = 'USD';
@@ -47,7 +75,7 @@ export function parsePrice(rawPrice) {
     currency = value < 100000 ? 'USD' : 'UZS';
   }
 
-  return { value, currency };
+  return { value, currency, perUnit: detectPerUnit(text) };
 }
 
 /**

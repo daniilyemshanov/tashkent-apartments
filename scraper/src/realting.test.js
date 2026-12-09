@@ -5,8 +5,10 @@ import {
   extractRealtingDescription,
   extractRealtingLocation,
   extractRealtingParams,
+  extractRealtingPrice,
   sanitizeRealtingDescription,
 } from './scrapers/realting.js';
+import { parsePrice } from './priceParser.js';
 import { parseParams } from './postFormat.js';
 import { detectDistrict } from './districtDetector.js';
 
@@ -163,4 +165,28 @@ test('extractRealtingParams extracts area, floor, floorsTotal, and yearBuilt for
   assert.equal(parsed.floor, 5);
   assert.equal(parsed.floorsTotal, 5);
   assert.equal(parsed.rooms, 3);
+});
+
+test('extractRealtingPrice prefers total price over per-sqm and parsePrice scales млн/млрд', () => {
+  const htmlBoth = `
+    <div class="price last-mb-0">
+      <div class="price-item" data-price-UZS="121,14 млрд сум" data-price-USD="$10,00 млн">$10,00 млн</div>
+      <div class="price-item color-gray fw-base fs-medium" data-price-USD="$2 500/м²">$2 500/м²</div>
+    </div>
+  `;
+  const $both = cheerio.load(htmlBoth);
+  const totalRaw = extractRealtingPrice($both);
+  assert.equal(totalRaw, '$10,00 млн');
+  assert.deepEqual(parsePrice(totalRaw), { value: 10000000, currency: 'USD', perUnit: null });
+  assert.deepEqual(parsePrice('$1,65 млн'), { value: 1650000, currency: 'USD', perUnit: null });
+
+  const htmlPerSqmOnly = `
+    <div class="price last-mb-0">
+      <div class="price-item color-gray fw-base fs-medium" data-price-USD="$1 000/м²">$1 000/м²</div>
+    </div>
+  `;
+  const $perSqm = cheerio.load(htmlPerSqmOnly);
+  const perSqmRaw = extractRealtingPrice($perSqm);
+  assert.equal(perSqmRaw, '$1 000/м²');
+  assert.deepEqual(parsePrice(perSqmRaw), { value: 1000, currency: 'USD', perUnit: 'sqm' });
 });

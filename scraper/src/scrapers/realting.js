@@ -76,7 +76,7 @@ export const REALTING_CATEGORIES = {
 // всё ещё зависит — сама структура URL (/property/{id}), а она
 // меняется на порядок реже вёрстки/классов.
 const LISTING_LINK_RE = /(?:^|\/\/realting\.uz)\/(property-to-rent|property|commercial|short-term-rental)\/(\d+)(?:[/?].*)?$/;
-const PRICE_RE = /\$[\d\s.,]+(?:\s?млн)?|[\d\s.,]{3,}\s*(?:UZS|сум|у\.?\s?е\.?)/i;
+const PRICE_RE = /\$[\d\s.,]+(?:\s*(?:млн|млрд|тыс))?(?:\s*\/\s*(?:м²|м2|сотка))?|[\d\s.,]{3,}\s*(?:млн|млрд)?\s*(?:UZS|сум|у\.?\s?е\.?)(?:\s*\/\s*(?:м²|м2|сотка))?/i;
 const MAX_PAGES = 1; // 1 страница (30 самых свежих объявлений на категорию) — крон ходит каждые 15 минут
 
 function extractListingId(href) {
@@ -500,6 +500,26 @@ export function extractRealtingParams($) {
   return lines.join('\n');
 }
 
+/**
+ * Извлекает цену со страницы объявления Realting: приоритет у общей цены
+ * объекта (.price .price-item без /м² и /сотка), и только если её нет —
+ * берётся цена за м² / за сотку с сохранением единицы измерения.
+ */
+export function extractRealtingPrice($) {
+  const candidates = [];
+  $('.price .price-item, .price-item').each((_, el) => {
+    const $el = $(el);
+    if ($el.closest('.tags-block').length > 0 && /цена за м/i.test($el.closest('li').text())) return;
+    const raw = ($el.attr('data-price-usd') || $el.text() || '').replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!raw || !/\d/.test(raw)) return;
+    const isPerUnit = /\/\s*(?:м²|м2|кв\.?\s*м|сотка|сот)/i.test(raw) || $el.hasClass('color-gray');
+    candidates.push({ raw, isPerUnit });
+  });
+  const total = candidates.find((c) => !c.isPerUnit);
+  if (total) return total.raw;
+  return candidates[0]?.raw || null;
+}
+
 export async function fetchRealtingDetails(url) {
   const { data: html } = await getWithRetry(
     url,
@@ -572,6 +592,7 @@ export async function fetchRealtingDetails(url) {
   const imageUrl = $('meta[property="og:image"]').attr('content') || null;
   const imageUrls = extractImageUrlsFromHtml($);
   const paramsText = extractRealtingParams($);
+  const pagePrice = extractRealtingPrice($);
 
   // См. marketSegment.js — ищем по всему тексту страницы, как и
   // sellerType чуть выше (тот же pageText, дополнительных запросов не
@@ -588,6 +609,7 @@ export async function fetchRealtingDetails(url) {
     address: location.address,
     metros: location.metros,
     paramsText,
+    pagePrice,
     sellerType,
     sellerNameLooksLikeAgent,
     locationDistrict,
