@@ -11,7 +11,9 @@
 const AREA_RE = /(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:кв\.?\s*м\.?|kv\.?\s*m\.?|кв(?![а-яё])|kv\b|м\s?²|m\s?²|m2|sq\.?\s?m)/i;
 
 // "3-комнатная", "3-х комнатную", "3 комн.", "3-комн", "3 xonali", "3 хонали"
-const ROOMS_RE = /(\d{1,2})[\s-]*(?:х[\s-]*)?(?:комн|xona(?:li)?|хона(?:ли)?)/i;
+// (?<![\/\d]) защищает от захвата этажности из формул вроде "2/9 xonali" или "5/2/9 xonali"
+const TRIPLE_RFT_RE = /(?<![\d/])(\d{1,2})\s*\/\s*(\d{1,2})\s*\/\s*(\d{1,2})(?![\d/])/;
+const ROOMS_RE = /(?<![\/\d])(\d{1,2})[\s-]*(?:х[\s-]*)?(?:комн|xona(?:li)?|хона(?:ли)?)/i;
 
 /**
  * @param {string|null|undefined} text
@@ -34,7 +36,12 @@ export function parseArea(text) {
  */
 export function parseRooms(text) {
   if (!text) return null;
-  const m = text.match(ROOMS_RE);
+  const triple = String(text).match(TRIPLE_RFT_RE);
+  if (triple) {
+    const [r, f, tot] = [Number(triple[1]), Number(triple[2]), Number(triple[3])];
+    if (r >= 1 && r <= 10 && f >= 1 && f <= tot && tot <= 60) return r;
+  }
+  const m = String(text).match(ROOMS_RE);
   if (!m) return null;
   const value = Number(m[1]);
   return Number.isFinite(value) && value > 0 && value <= 20 ? value : null;

@@ -738,7 +738,7 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
     // так гарантированно нет источника, откуда это число могло бы
     // просочиться повторно.
     const paramsFacts = parseParams(item.params_text);
-    const rooms = propertyType === 'commercial' ? null : (classification.rooms ?? llmInfo.rooms ?? paramsFacts.rooms ?? null);
+    const rooms = propertyType === 'commercial' ? null : (classification.rooms ?? paramsFacts.rooms ?? llmInfo.rooms ?? null);
     const area = classification.area ?? llmInfo.area_living ?? paramsFacts.area ?? null;
 
     // Сегмент (новостройка/вторичка) — LLM как последний фолбэк, если

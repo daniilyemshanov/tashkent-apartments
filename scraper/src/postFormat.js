@@ -33,7 +33,12 @@ export const MAX_PHOTOS = 10; // лимит Telegram на один альбом
 export function parseRooms(...texts) {
   const text = texts.filter(Boolean).join(' \n ');
   if (!text) return null;
-  const m = text.match(/(?:^|[^\d.])(\d{1,2})\s*-?\s*(?:комн\w*|х?\s*комн|xona\w*|хона\w*)(?=$|[^а-яёa-z0-9])/i);
+  const triple = text.match(/(?<![\d/])(\d{1,2})\s*\/\s*(\d{1,2})\s*\/\s*(\d{1,2})(?![\d/])/);
+  if (triple) {
+    const [r, f, tot] = [Number(triple[1]), Number(triple[2]), Number(triple[3])];
+    if (r >= 1 && r <= 10 && f >= 1 && f <= tot && tot <= 60) return r;
+  }
+  const m = text.match(/(?<![\/\d])(\d{1,2})\s*-?\s*(?:комн\w*|х?\s*комн|xona\w*|хона\w*)(?=$|[^а-яёa-z0-9])/i);
   if (!m) return null;
   const n = Number(m[1]);
   return n >= 1 && n <= 20 ? n : null;
@@ -583,7 +588,8 @@ export function cleanDescription(listing) {
     .replace(/([А-Яа-яЁёA-Za-z]{2,})\.([А-Яа-яЁёA-Za-z]{2,})/g, '$1. $2')
     .replace(/\s+([.,;!])/g, '$1')
     .replace(/([.,;!])(?:\s*[.,;!])+/g, '$1')
-    .replace(/^[,;:\-–.\s]+/, '')
+    .replace(/^[,;:\-–.\s*]+/, '')
+    .replace(/[*=_~•\s]+$/, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
   if (/\bcookies?\b|улучшить производительность сайта|статистических показателей использования сайта/i.test(text)) {
@@ -718,9 +724,25 @@ export function buildPostCaption(listing) {
   const combinedText = `${listing.title || ''}\n${listing.raw_text || ''}`;
   const fromText = parseFloors(listing.title, listing.raw_text);
   const fromParams = parseParams(listing.params_text);
-  const floor = fromParams.floor ?? fromText.floor;
-  const floorsTotal = fromParams.floorsTotal ?? fromText.floorsTotal;
-  const rooms = listing.rooms ?? fromParams.rooms ?? fromText.rooms ?? parseRooms(listing.title, listing.raw_text) ?? null;
+  const rawFloor = fromParams.floor ?? fromText.floor ?? null;
+  const rawFloorsTotal = fromParams.floorsTotal ?? fromText.floorsTotal ?? null;
+  const floorValid = !(rawFloor && rawFloorsTotal && rawFloor > rawFloorsTotal);
+  const floor = floorValid ? rawFloor : null;
+  const floorsTotal = floorValid ? rawFloorsTotal : null;
+
+  const isApartment = !listing.property_type || listing.property_type === 'apartment';
+  const maxRooms = isApartment ? 7 : 20;
+  const parsedRooms = fromText.rooms ?? parseRooms(listing.title, listing.raw_text) ?? null;
+  const dbRoomsValid =
+    Number.isFinite(Number(listing.rooms)) &&
+    Number(listing.rooms) >= 1 &&
+    Number(listing.rooms) <= maxRooms &&
+    !(isApartment && fromText.rooms && fromText.floorsTotal && Number(listing.rooms) === fromText.floorsTotal && fromText.rooms !== fromText.floorsTotal);
+  const roomsCandidate =
+    fromParams.rooms ??
+    (dbRoomsValid ? Number(listing.rooms) : null) ??
+    parsedRooms;
+  const rooms = roomsCandidate && roomsCandidate >= 1 && roomsCandidate <= maxRooms ? roomsCandidate : null;
   const areaValue = listing.area ?? fromParams.area;
   const areaNum = areaValue ? Number(areaValue) : null;
   const areaStr = areaNum && Number.isFinite(areaNum)
@@ -861,10 +883,10 @@ export function buildPostCaption(listing) {
   const tail = [footerLine];
   if (tags) tail.push(tags);
 
-  // 6. Описание в сворачиваемой цитате <blockquote expandable> с учётом лимита 1024 символа
+  // 6. Описание в сворачиваемой цитате <blockquote expandable> без деструктивного автоперевода
   const fixedLength = [...lines, ...tail].join('\n').length + 2;
-  const translatedDesc = translateUzDescription(cleanDescription(listing), listing);
-  const formattedDesc = formatDescriptionParagraphs(translatedDesc);
+  const cleanedDesc = cleanDescription(listing);
+  const formattedDesc = formatDescriptionParagraphs(cleanedDesc);
   const quoteBlock = fitHtmlBlockquoteDescription(formattedDesc, CAPTION_LIMIT - fixedLength);
 
   if (quoteBlock) lines.push(quoteBlock);

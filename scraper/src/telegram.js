@@ -390,10 +390,10 @@ export async function sendListingPost(targetChatId, listing, extraOpts, buttons,
     let venueTitle = `📍 ${districtLabel}`;
     let venueAddress = 'примерно, на месте уточним';
     if (resolved?.precision === 'exact') {
-      venueAddress = listing.address || (listing.geo_coords ? coordsCaption(listing.geo_coords) : 'точная точка из объявления');
+      venueAddress = listing.address || (listing.geo_coords ? coordsCaption(listing.geo_coords) : 'точная точка');
     } else if ((resolved?.precision === 'landmark' || resolved?.precision === 'yandex') && resolved.matchedLabel) {
       venueTitle = `📍 ${districtLabel} · ${resolved.matchedLabel}`;
-      venueAddress = `ориентир: ${resolved.matchedLabel} (примерно)`;
+      venueAddress = 'примерная точка по ориентиру';
     }
     try {
       control = await withTelegramRetry(() =>

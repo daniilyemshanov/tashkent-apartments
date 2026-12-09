@@ -13,7 +13,12 @@ import {
   translateUzDescription,
   collectPhotos,
   computeMarketDealBadge,
+  parseRooms as parseRoomsPost,
 } from './postFormat.js';
+import { parseRooms as parseRoomsDetails } from './listingDetails.js';
+import { parsePrice } from './priceParser.js';
+import { detectDistrict, resolvePreciseCoords } from './districtDetector.js';
+import { validateRenderedCaption } from './postSanity.js';
 
 test('parseRooms and parseArea handle RU and UZ formats', () => {
   assert.equal(parseRooms('3-комнатная квартира на Юнусабаде'), 3);
@@ -146,7 +151,7 @@ test('buildPostCaption formats Uzbek student rent listing with price range, Mo\'
   assert.ok(caption.includes('<b>от 750 тыс. до 1 млн сум</b>'));
   assert.ok(caption.includes('📍 Чиланзарский · Nizomiy universiteti'));
   assert.ok(caption.includes('<blockquote expandable>'));
-  assert.ok(caption.includes('есть свободные места'));
+  assert.ok(caption.includes('joylarimiz bor'));
   assert.ok(caption.endsWith('#аренда #подселение #Чиланзарский'));
   assert.ok(caption.length <= 1024);
 });
@@ -314,4 +319,68 @@ test('buildPostCaption renders price drop banner only for <= -3% and renders mar
     url: 'https://olx.uz/d/2.html',
   });
   assert.ok(!minor.includes('Цена снижена'));
+});
+
+test('golden regression suite: Tashkent R/F/T, prices, INDEX block, HTML escaping, and validateRenderedCaption', () => {
+  // 1. 5/2/9 xonali uy sotiladi — не должен давать 9-комн или калечить текст автопереводом
+  const humoyunListing = {
+    source: 'olx',
+    deal_type: 'sale',
+    property_type: 'apartment',
+    rooms: 9, // даже если старый парсер сохранил 9 в БД, R/F/T исправит на 5!
+    area: 110,
+    price_value: 140000,
+    price_currency: 'USD',
+    district: detectDistrict({ title: 'Мирзо Улугбек тумани Хумоюн массивида 5/2/9 xonali uy sotiladi' }),
+    title: 'Мирзо Улугбек тумани Хумоюн массивида 5/2/9 xonali uy sotiladi',
+    raw_text: 'Светлая квартира: 5/2/9 xonali uy sotiladi,ремонтом,мебелью *',
+    url: 'https://olx.uz/d/humoyun.html',
+  };
+  assert.equal(humoyunListing.district, 'Мирзо-Улугбекский');
+  assert.equal(parseRoomsPost('5/2/9 xonali uy sotiladi'), 5);
+  assert.equal(parseRoomsDetails('5/2/9 xonali uy sotiladi'), 5);
+  assert.equal(parseRoomsPost('3/4/9'), 3);
+  assert.equal(parseRoomsPost('2/1/5'), 2);
+  assert.equal(parseRoomsPost('4 хона 72 кв.м'), 4);
+  assert.equal(parseRoomsPost('6 xona hovli'), 6);
+
+  const humoyunCaption = buildPostCaption(humoyunListing);
+  assert.ok(humoyunCaption.includes('<b>Продажа · 5-комн · 110 м² · 2/9 эт.</b>'));
+  assert.ok(humoyunCaption.includes('5/2/9 xonali uy sotiladi, ремонтом, мебелью'));
+  assert.ok(!humoyunCaption.includes('/-комн'));
+  assert.ok(!humoyunCaption.endsWith('*'));
+  assert.deepEqual(validateRenderedCaption(humoyunCaption, humoyunListing), { ok: true, errors: [] });
+
+  // 2. Цены: $10,00 млн, $1,65 млн, 1817,1 млн сум, $1 000/м²
+  assert.deepEqual(parsePrice('$10,00 млн'), { value: 10000000, currency: 'USD', perUnit: null });
+  assert.deepEqual(parsePrice('$1,65 млн'), { value: 1650000, currency: 'USD', perUnit: null });
+  assert.deepEqual(parsePrice('1817,1 млн сум'), { value: 1817100000, currency: 'UZS', perUnit: null });
+  assert.deepEqual(parsePrice('$1 000/м²'), { value: 1000, currency: 'USD', perUnit: 'sqm' });
+
+  // 3. Блок "С 2" ТК INDEX — не Ц-2
+  const idxCoords = resolvePreciseCoords({
+    title: 'Помещение Блок "С 2" Торгового комплекса INDEX',
+    district: 'Янгихаётский',
+  });
+  assert.equal(idxCoords.matchedLabel, 'ТК INDEX');
+  assert.notEqual(idxCoords.matchedLabel, 'Ц-2');
+
+  // 4. Спецсимволы и кривые запятые
+  const xssListing = {
+    source: 'realting',
+    deal_type: 'sale',
+    property_type: 'apartment',
+    rooms: 2,
+    area: 65,
+    price_value: 75000,
+    price_currency: 'USD',
+    district: 'Юнусабадский',
+    seller_name: 'Tim & "Kim"',
+    label_kind: 'owner',
+    raw_text: 'Уютная,светлая <script>alert(1)</script> & балкон.',
+    url: 'https://realting.uz/property/1?a=1&b=2',
+  };
+  const xssCaption = buildPostCaption(xssListing);
+  assert.ok(xssCaption.includes('Уютная, светлая &lt;script&gt;alert(1)&lt;/script&gt; &amp; балкон.'));
+  assert.deepEqual(validateRenderedCaption(xssCaption, xssListing), { ok: true, errors: [] });
 });
