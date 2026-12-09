@@ -421,3 +421,47 @@ export async function getApartmentSaleMedians(exchangeRateUsdUzs = Number(proces
   cachedApartmentMedians = map;
   return map;
 }
+
+const GEO_CACHE_HIT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const GEO_CACHE_MISS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export async function getGeoCache(queryKey) {
+  if (!queryKey) return undefined;
+  try {
+    const { data, error } = await supabase
+      .from('geo_cache')
+      .select('district, lat, lng, label, precision, created_at')
+      .eq('query_key', queryKey)
+      .maybeSingle();
+    if (error || !data) return undefined;
+    const ageMs = Date.now() - new Date(data.created_at).getTime();
+    const ttl = data.lat != null ? GEO_CACHE_HIT_TTL_MS : GEO_CACHE_MISS_TTL_MS;
+    if (!Number.isFinite(ageMs) || ageMs > ttl) return undefined;
+    if (data.lat == null || data.lng == null) return null;
+    return {
+      lat: Number(data.lat),
+      lng: Number(data.lng),
+      district: data.district || null,
+      matchedLabel: data.label || queryKey,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export async function saveGeoCache(queryKey, result) {
+  if (!queryKey) return;
+  try {
+    await supabase.from('geo_cache').upsert({
+      query_key: queryKey,
+      district: result?.district || null,
+      lat: result?.lat ?? null,
+      lng: result?.lng ?? null,
+      label: result?.matchedLabel || null,
+      precision: result ? 'yandex' : null,
+      created_at: new Date().toISOString(),
+    });
+  } catch {
+    // non-critical cache write
+  }
+}

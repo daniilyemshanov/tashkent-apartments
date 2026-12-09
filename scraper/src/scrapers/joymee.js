@@ -211,6 +211,10 @@ export async function fetchJoymeeListings(dealType = 'rent', propertyType = 'apa
 
     const imageUrl = item.image || null;
 
+    const rawAddressLine = String(item.address_line || '').replace(/\s+/g, ' ').trim();
+    const isCityPlaceholder = /^(?:город\s+ташкент|ташкент|toshkent(?:\s+shahri)?)$/i.test(rawAddressLine);
+    const address = rawAddressLine && !isCityPlaceholder ? rawAddressLine : '';
+
     listings.push({
       id: `joymee_${id}`,
       source: 'joymee',
@@ -225,6 +229,7 @@ export async function fetchJoymeeListings(dealType = 'rent', propertyType = 'apa
       seller_is_organization: sellerIsOrganization,
       seller_name: sellerName,
       raw_district: rawDistrict,
+      ...(address ? { address } : {}),
       image_url: imageUrl,
       params_text: paramsTextFromApiItem(item),
     });

@@ -174,6 +174,7 @@ export function computeOwnerScore({
   sellerIsOrganization = false,
   sellerName = null,
   sellerNameLooksLikePerson = false,
+  softMultiPhone = false,
   source = null,
 }) {
   if (isConfirmedAgent) {
@@ -214,6 +215,11 @@ export function computeOwnerScore({
     signals.push(`text:${textAgentSignal}`);
   } else {
     score += 6;
+  }
+
+  if (softMultiPhone) {
+    score -= 10;
+    signals.push('two_phones_in_text');
   }
 
   if (typeof sellerListingsCount === 'number') {

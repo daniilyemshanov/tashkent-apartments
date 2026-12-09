@@ -31,6 +31,12 @@ if (token) {
   });
 }
 
+export function yandexMapZoom(precision) {
+  if (precision === 'exact') return 16;
+  if (precision === 'yandex' || precision === 'landmark') return 15;
+  return 12;
+}
+
 export function stripHtmlToPlainText(html) {
   return String(html || '')
     .replace(/<a\s+href="([^"]+)"[^>]*>([^<]*)<\/a>/gi, '$2 ($1)')
@@ -378,10 +384,11 @@ export async function sendListingPost(targetChatId, listing, extraOpts, buttons,
   const resolved = listing.resolved_coords || resolvePreciseCoords(listing);
   const fallbackCoords = !resolved ? getDistrictCoords(listing.district) : null;
   const coords = resolved ? [resolved.lat, resolved.lng] : fallbackCoords;
+  const zoom = yandexMapZoom(resolved?.precision);
   const venueButtons = coords
     ? [
         ...buttons,
-        [{ text: '🗺 Яндекс.Карты', url: `https://yandex.uz/maps/?pt=${coords[1]},${coords[0]}&z=16&l=map` }],
+        [{ text: '🗺 Яндекс.Карты', url: `https://yandex.uz/maps/?pt=${coords[1]},${coords[0]}&z=${zoom}&l=map` }],
       ]
     : buttons;
   const markup = { inline_keyboard: venueButtons };

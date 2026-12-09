@@ -822,16 +822,20 @@ export function buildPostCaption(listing) {
     lines.push(`🔥 <b>Ниже рынка на ${dealBadge.discountPct}%</b> (медиана $${spaced(dealBadge.medianUsd)}/м²)`);
   }
 
-  // 3. Локация
+  // 3. Локация + автоматическое ближайшее метро (<= 1.8 км для точных/ориентирных координат)
   const precise = resolvePreciseCoords(listing);
-  const metro = precise && precise.precision !== 'district' ? findNearestMetro(precise.lat, precise.lng) : null;
+  const metro = precise && precise.precision !== 'district' ? findNearestMetro(precise.lat, precise.lng, 1800) : null;
   const locParts = [listing.district || null];
   if (precise?.precision === 'landmark' && precise.matchedLabel) locParts.push(precise.matchedLabel);
   if (landmarkHint && !locParts.some((p) => p && landmarkHint.toLowerCase().includes(p.toLowerCase()))) {
     locParts.push(landmarkHint);
   }
-  if (metro && !locParts.some((p) => p && p.includes(metro.name))) {
-    locParts.push(`м. ${metro.name} (${metro.distanceMeters} м)`);
+  const textHasMetro =
+    metro &&
+    (locParts.some((p) => p && p.toLowerCase().includes(metro.name.toLowerCase())) ||
+      combinedText.toLowerCase().includes(metro.name.toLowerCase()));
+  if (metro && !textHasMetro) {
+    locParts.push(`🚇 ~${metro.distanceMeters} м до м. ${metro.name}`);
   }
   const locLine = locParts.filter(Boolean).join(' · ');
   if (locLine) lines.push(`📍 ${escapeHtml(locLine)}`);

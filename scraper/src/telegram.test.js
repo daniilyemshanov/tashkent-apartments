@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 process.env.SUPABASE_URL ||= 'https://example.supabase.co';
 process.env.SUPABASE_SERVICE_KEY ||= 'test-service-key';
 
-const { sendListingPost, stripHtmlToPlainText, withTelegramRetry } = await import('./telegram.js');
+const { sendListingPost, stripHtmlToPlainText, withTelegramRetry, yandexMapZoom } = await import('./telegram.js');
 
 test('stripHtmlToPlainText strips HTML tags and unescapes entities', () => {
   const html = '<b>Продажа</b> · <a href="https://olx.uz/1?a=1&amp;b=2">OLX</a>\n<blockquote expandable>Текст &lt;test&gt; &amp; всё</blockquote>';
@@ -73,4 +73,12 @@ test('withTelegramRetry retries on 429 Too Many Requests with retry_after', asyn
   assert.equal(res, 'ok');
   assert.equal(attempts, 2);
   assert.deepEqual(waits, [3000]);
+});
+
+test('yandexMapZoom selects zoom by coordinate precision', () => {
+  assert.equal(yandexMapZoom('exact'), 16);
+  assert.equal(yandexMapZoom('landmark'), 15);
+  assert.equal(yandexMapZoom('yandex'), 15);
+  assert.equal(yandexMapZoom('district'), 12);
+  assert.equal(yandexMapZoom(null), 12);
 });

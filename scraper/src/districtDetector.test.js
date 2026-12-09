@@ -10,6 +10,7 @@ import {
   resolvePreciseCoords,
   resolvePreciseCoordsAsync,
   geocodeWithYandex,
+  extractGeocodeQuery,
   clearYandexGeocodeCache,
   normalizeUzGeoText,
 } from './districtDetector.js';
@@ -355,10 +356,116 @@ test('block C-2 / С 2 does not teleport Yangihayot listing to Mirzo-Ulugbek Ц-
     };
   };
   const asyncFallback = await resolvePreciseCoordsAsync(
-    { title: 'Продаётся помещение', address: 'ул. Софдил 12', district: 'Янгихаётский' },
+    { title: 'Продаётся помещение', address: 'ул. Тестовая Несуществующая 12', district: 'Янгихаётский' },
     { apiKey: 'test-key', fetchImpl: wrongDistrictFetch }
   );
   assert.match(decodeURIComponent(requestedUrl), /Янгихаётский/);
   assert.equal(asyncFallback.precision, 'district');
   assert.equal(detectByCoords(asyncFallback.lat, asyncFallback.lng), 'Янгихаётский');
+});
+
+test('extractGeocodeQuery respects Cyrillic word boundaries and LANDMARK_COORDS resolves quarters', () => {
+  assert.equal(extractGeocodeQuery({ title: 'Мирзо Улугбек тумани Хумоюн массивида 5/2/9 xonali uy sotiladi' }), null);
+  assert.equal(extractGeocodeQuery({ title: 'Улугбекский район, улица Буюк Ипак Йули 12' }), 'Буюк Ипак Йули 12');
+
+  const y7 = resolvePreciseCoords({ title: 'Продаю 2-комн квартира. Юнусабадский район 7 квартал', district: 'Юнусабадский' });
+  assert.equal(y7.precision, 'landmark');
+  assert.equal(y7.matchedLabel, 'Юнусабад 7 квартал');
+
+  const ch20a = resolvePreciseCoords({ title: 'Chil 20A 3/8/9', district: 'Чиланзарский' });
+  assert.equal(ch20a.precision, 'landmark');
+  assert.equal(ch20a.matchedLabel, 'Чиланзар 20А');
+
+  const humoyun = resolvePreciseCoords({ title: 'Хумоюн массивида 5/2/9 xonali uy', district: 'Мирзо-Улугбекский' });
+  assert.equal(humoyun.precision, 'landmark');
+  assert.equal(humoyun.matchedLabel, 'массив Хумоюн');
+});
+
+test('extractGeocodeQuery extracts ZhK/landmarks, geocodeWithYandex rejects locality kind, and findNearestMetro uses 1.8km walk dist', async () => {
+  clearYandexGeocodeCache();
+
+  assert.equal(extractGeocodeQuery({ title: 'Tiara Residence Продается 3-комн' }), 'Tiara Residence');
+  assert.equal(extractGeocodeQuery({ title: 'Park City Olmazor 130 кв' }), 'Park City Olmazor');
+  assert.equal(extractGeocodeQuery({ title: 'Квартира', raw_text: 'ор-р Военный госпиталь, ремонт' }), 'Военный госпиталь');
+  assert.equal(extractGeocodeQuery({ title: 'Квартира', raw_text: 'рядом с Экопарк и школой' }), 'Экопарк и школой');
+
+  // Отсев заглушки kind: 'locality' / 'district' от Яндекса
+  const localityFetch = async () => ({
+    ok: true,
+    json: async () => ({
+      response: {
+        GeoObjectCollection: {
+          featureMember: [
+            {
+              GeoObject: {
+                name: 'Ташкент',
+                Point: { pos: '69.2787 41.3123' },
+                metaDataProperty: { GeocoderMetaData: { kind: 'locality' } },
+              },
+            },
+          ],
+        },
+      },
+    }),
+  });
+  assert.equal(await geocodeWithYandex('Какая-то улица 1', { apiKey: 'test-key', fetchImpl: localityFetch }), null);
+
+  // findNearestMetro: в пределах 1.8 км с округлением до 50 м, > 2 км -> null
+  const near = findNearestMetro(41.296, 69.279, 1800);
+  assert.ok(near);
+  assert.equal(near.name, 'Ойбек');
+  assert.equal(near.distanceMeters % 50, 0);
+  assert.ok(near.distanceMeters <= 1800);
+  assert.equal(findNearestMetro(41.42, 69.42, 1800), null);
+});
+
+test('tashkentAliases & gazetteer resolve classic names, infer district, block false positives, and run < 500ms for 100 listings', () => {
+  // 1. Старые/народные названия
+  const l4 = resolvePreciseCoords({ title: 'Продаётся 2-комн квартира, Лисунова 4', district: 'Яшнабадский' });
+  assert.equal(l4.precision, 'landmark');
+  assert.match(l4.matchedLabel, /Лисунова|Авиасозлар/);
+
+  const kk = resolvePreciseCoords({ title: 'Каракамыш 2/4, 3-комн', district: 'Алмазарский' });
+  assert.equal(kk.precision, 'landmark');
+  assert.match(kk.matchedLabel, /Каракамыш 2\/4/);
+
+  const mg = resolvePreciseCoords({ title: 'Квартира у м. Максим Горький', district: 'Мирзо-Улугбекский' });
+  assert.equal(mg.precision, 'landmark');
+
+  const vv = resolvePreciseCoords({ title: 'Массив Высоковольтный, 2-комн', district: 'Мирзо-Улугбекский' });
+  assert.equal(vv.precision, 'landmark');
+  assert.equal(vv.matchedLabel, 'Высоковольтный');
+
+  const kad = resolvePreciseCoords({ title: 'Район базара Кадышева', district: 'Яшнабадский' });
+  assert.equal(kad.precision, 'landmark');
+
+  // 2. Определение района через справочник/алиасы, если район не написан в тексте
+  assert.equal(detectDistrict({ title: 'Срочно 2-комн на Высоковольтный' }), 'Мирзо-Улугбекский');
+  assert.equal(detectDistrict({ title: 'Продаётся дом в Бешкайрагач' }), 'Учтепинский');
+
+  // 3. Защита от ложных срабатываний на бытовых словах и телепортов
+  const everyday = resolvePreciseCoords({
+    title: 'Светлая квартира в центре, рядом парк, школа и магазин, 2 блок',
+    district: 'Чиланзарский',
+  });
+  assert.equal(everyday.precision, 'district');
+
+  const wrongDist = resolvePreciseCoords({
+    title: 'Массив Высоковольтный',
+    district: 'Сергелийский',
+  });
+  assert.equal(wrongDist.precision, 'district');
+
+  // 4. Скорость: 100 объявлений < 500 мс
+  const sample = {
+    title: 'Продаётся 3-комн квартира в ЖК Oz Zamin, массив Высоковольтный, рядом школа и парк',
+    raw_text: 'Уютная квартира с ремонтом, мебелью и техникой, улица Паркентская 180.',
+    district: 'Мирзо-Улугбекский',
+  };
+  const t0 = performance.now();
+  for (let i = 0; i < 100; i++) {
+    resolvePreciseCoords(sample);
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 500, `Expected < 500ms for 100 listings, got ${elapsedMs.toFixed(1)}ms`);
 });

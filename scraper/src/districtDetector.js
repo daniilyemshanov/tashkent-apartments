@@ -2,12 +2,18 @@
 // Используется в run.js как fallback, когда ни явное название района в тексте,
 // ни структурные поля площадки не дали канонического района.
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { normalizeDistrict } from './districts.js';
+import { TASHKENT_ALIASES } from './data/tashkentAliases.js';
 
 const DISTRICTS_GEOJSON = JSON.parse(
   readFileSync(new URL('./data/tashkent_districts.geojson', import.meta.url), 'utf8')
 );
+
+const GAZETTEER_URL = new URL('./data/tashkentGazetteer.json', import.meta.url);
+const OSM_GAZETTEER = existsSync(GAZETTEER_URL)
+  ? JSON.parse(readFileSync(GAZETTEER_URL, 'utf8'))
+  : [];
 
 const CYR_TO_LAT = {
   а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'yo', ж: 'j', з: 'z',
@@ -572,6 +578,12 @@ export function detectDistrict({
     if (fromClean) return normalizeDistrict(fromClean);
   }
 
+  // Fallback через офлайн-справочник (zhk/area) и алиасы, если район не назван прямо
+  for (const field of [district_raw, address, title, stripProximityPhrases(description)]) {
+    const match = lookupGazetteerInField(field, null, { allowStreets: false, allowPoi: false });
+    if (match?.entry?.d) return normalizeDistrict(match.entry.d);
+  }
+
   return detectByCoords(lat, lng);
 }
 
@@ -596,7 +608,7 @@ export const TASHKENT_METRO_STATIONS = [
   { name: 'Янгихаёт', lat: 41.2131, lng: 69.2179, aliases: ['метро янгихает', 'метро янгихаёт', 'чинор', 'chinor'] },
   // Узбекистанская линия
   { name: 'Беруни', lat: 41.3452, lng: 69.2072, aliases: ['беруни', 'беруний', 'beruniy'] },
-  { name: 'Тинчлик', lat: 41.3338, lng: 69.2189, aliases: ['тинчлик', 'tinchlik'] },
+  { name: 'Тинчлик', lat: 41.3338, lng: 69.2189, aliases: ['тинчлик', 'tinchlik', 'tinchli'] },
   { name: 'Чорсу', lat: 41.3266, lng: 69.2348, aliases: ['чорсу', 'chorsu'] },
   { name: 'Гафур Гулям', lat: 41.3237, lng: 69.2471, aliases: ['гафур гулям', 'гафура гуляма', 'gafur gulom'] },
   { name: 'Алишер Навои', lat: 41.3189, lng: 69.2546, aliases: ['алишер навои', 'алишера навои', 'alisher navoiy'] },
@@ -644,10 +656,11 @@ function haversineMeters(lat1, lng1, lat2, lng2) {
 }
 
 /**
- * Ищет ближайшую станцию метро Ташкента в радиусе 1500 м по формуле Haversine.
+ * Ищет ближайшую станцию метро Ташкента в радиусе maxDistanceMeters (по умолчанию 1800 м)
+ * с поправкой ×1.25 на реальный пешеходный путь и округлением до 50 м.
  * @returns {{ name: string, distanceMeters: number } | null}
  */
-export function findNearestMetro(lat, lng, maxDistanceMeters = 1500) {
+export function findNearestMetro(lat, lng, maxDistanceMeters = 1800) {
   const nLat = Number(lat);
   const nLng = Number(lng);
   if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return null;
@@ -655,9 +668,10 @@ export function findNearestMetro(lat, lng, maxDistanceMeters = 1500) {
 
   let best = null;
   for (const st of TASHKENT_METRO_STATIONS) {
-    const d = haversineMeters(nLat, nLng, st.lat, st.lng);
-    if (d <= maxDistanceMeters && (!best || d < best.distanceMeters)) {
-      best = { name: st.name, distanceMeters: d };
+    const rawMeters = haversineMeters(nLat, nLng, st.lat, st.lng);
+    const walkMeters = Math.max(50, Math.round((rawMeters * 1.25) / 50) * 50);
+    if (walkMeters <= maxDistanceMeters && (!best || walkMeters < best.distanceMeters)) {
+      best = { name: st.name, distanceMeters: walkMeters };
     }
   }
   return best;
@@ -684,16 +698,83 @@ const LANDMARK_COORDS = [
   { label: 'ЖК Assalom Sohil', lat: 41.2855, lng: 69.3115, aliases: ['assalom sohil'] },
   { label: 'ЖК Olmazor Business City', lat: 41.3515, lng: 69.2395, aliases: ['olmazor business city'] },
   { label: 'ЖК Bobur Residence', lat: 41.2825, lng: 69.2545, aliases: ['bobur residence'] },
+  { label: 'ЖК Oz Zamin', lat: 41.2985, lng: 69.3225, aliases: ['oz zamin', 'оз замин'] },
+  { label: 'ЖК Park City Olmazor', lat: 41.3535, lng: 69.2365, aliases: ['park city olmazor', 'park city'] },
+  { label: 'ЖК Tiara Residence', lat: 41.3265, lng: 69.3185, aliases: ['tiara residence'] },
+  { label: 'ЖК Alfraganus', lat: 41.2815, lng: 69.2865, aliases: ['alfraganus', 'алфраганус'] },
+  { label: 'ЖК Manzara', lat: 41.3675, lng: 69.2995, aliases: ['manzara', 'манзара'] },
+  { label: 'ЖК Yunusabad Residence', lat: 41.3725, lng: 69.2925, aliases: ['yunusabad residence'] },
+  { label: 'ЖК Infinity', lat: 41.3025, lng: 69.2895, aliases: ['жк infinity', 'jk infinity', 'infinity'] },
+  { label: 'ЖК Seoul Mun', lat: 41.3015, lng: 69.2565, aliases: ['seoul mun', 'сеул мун'] },
+  { label: 'Гунча', lat: 41.3255, lng: 69.2165, aliases: ['гунча', 'guncha'] },
+  { label: 'Саракулька', lat: 41.2785, lng: 69.2995, aliases: ['саракулька', 'сарыкулька', 'sarakolka', 'sarako lka'] },
+  { label: 'Джами', lat: 41.3515, lng: 69.2545, aliases: ['джами', 'жомий', 'jomiy'] },
+  { label: 'Алайский базар', lat: 41.3185, lng: 69.2815, aliases: ['алайский', 'алайский базар', 'oloy bozori'] },
+  { label: 'Чорсу', lat: 41.3265, lng: 69.2345, aliases: ['чорсу', 'chorsu'] },
+  { label: 'Текстильный', lat: 41.2755, lng: 69.2545, aliases: ['текстильный', 'текстиль', 'текстилькомбинат'] },
+  { label: 'Электроаппарат', lat: 41.2845, lng: 69.3105, aliases: ['электроаппарат', 'elektroapparat'] },
+  { label: 'Новомосковская', lat: 41.3245, lng: 69.2995, aliases: ['новомосковская', 'novomoskovskaya'] },
   // Массивы и кварталы (конкретные)
   { label: 'ТТЗ-4', lat: 41.3575, lng: 69.3735, aliases: ['ттз 4', 'ттз-4', 'ttz 4', 'ttz-4'] },
+  { label: 'ТТЗ-3', lat: 41.3550, lng: 69.3700, aliases: ['ттз 3', 'ттз-3', 'ttz 3', 'ttz-3'] },
   { label: 'ТТЗ-2', lat: 41.3525, lng: 69.3665, aliases: ['ттз 2', 'ттз-2', 'ttz 2', 'ttz-2'] },
   { label: 'ТТЗ-1', lat: 41.3485, lng: 69.3615, aliases: ['ттз 1', 'ттз-1', 'ttz 1', 'ttz-1'] },
   { label: 'ТТЗ', lat: 41.3535, lng: 69.3675, aliases: ['ттз', 'ttz', 'тракторный'] },
+  { label: 'массив Хумоюн', lat: 41.3515, lng: 69.3425, aliases: ['хумоюн', 'humoyun', 'хумаюн'] },
+  { label: 'массив Кумарик', lat: 41.2465, lng: 69.2585, aliases: ['кумарик', 'qumariq'] },
   { label: 'Карасу-6', lat: 41.3375, lng: 69.3625, aliases: ['карасу 6', 'карасу-6', 'qorasuv 6'] },
+  { label: 'Карасу-5', lat: 41.3360, lng: 69.3600, aliases: ['карасу 5', 'карасу-5', 'qorasuv 5'] },
   { label: 'Карасу-4', lat: 41.3345, lng: 69.3575, aliases: ['карасу 4', 'карасу-4', 'qorasuv 4'] },
+  { label: 'Карасу-3', lat: 41.3325, lng: 69.3545, aliases: ['карасу 3', 'карасу-3', 'qorasuv 3'] },
   { label: 'Карасу-2', lat: 41.3305, lng: 69.3515, aliases: ['карасу 2', 'карасу-2', 'qorasuv 2'] },
   { label: 'Карасу-1', lat: 41.3285, lng: 69.3475, aliases: ['карасу 1', 'карасу-1', 'qorasuv 1'] },
   { label: 'Карасу', lat: 41.3335, lng: 69.3555, aliases: ['карасу', 'корасув', 'qorasuv'] },
+  ...[1, 2, 3, 4, 5, 6, 7].map((q) => ({
+    label: `Куйлюк-${q}`,
+    lat: 41.2445 + (q - 1) * 0.0005,
+    lng: 69.3275 + (q - 1) * 0.0012,
+    aliases: [`куйлюк ${q}`, `куйлюк-${q}`, `qoyliq ${q}`, `qoyliq-${q}`],
+  })),
+  ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19].map((q) => ({
+    label: `Юнусабад ${q} квартал`,
+    lat: q <= 10 ? 41.356 + (q - 1) * 0.0015 : 41.368 + (q - 11) * 0.0014,
+    lng: q <= 10 ? 69.282 + (q % 3) * 0.005 : 69.295 + ((q - 11) % 4) * 0.005,
+    aliases: [
+      `юнусабад ${q}`, `юнусабад-${q}`, `юнусабад ${q} кв`, `юнусабад ${q} квартал`,
+      `юнусабадский ${q}`, `юнусабадский район ${q}`, `юнусабадский район ${q} квартал`,
+      `юнус-абад ${q}`, `юнус абад ${q}`, `yunusobod ${q}`, `yunusabad ${q}`,
+    ],
+  })),
+  {
+    label: 'Чиланзар 20А',
+    lat: 41.2695,
+    lng: 69.1865,
+    aliases: ['чиланзар 20а', 'чиланзар-20а', 'чилонзор 20а', 'chilanzar 20a', 'chilonzor 20a', 'chil 20a'],
+  },
+  ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 17, 18, 19, 20].map((q) => ({
+    label: `Чиланзар ${q} квартал`,
+    lat: 41.2765 - (q % 4) * 0.002,
+    lng: 69.2115 - Math.floor(q / 5) * 0.006,
+    aliases: [
+      `чиланзар ${q}`, `чиланзар-${q}`, `чиланзарский ${q}`, `чиланзарский район ${q} квартал`,
+      `чилонзор ${q}`, `chilanzar ${q}`, `chilonzor ${q}`, `chil ${q}`,
+    ],
+  })),
+  ...[11, 12, 13, 14, 15, 21, 22, 23, 24, 25, 26].map((q) => ({
+    label: `Чиланзар ${q} квартал`,
+    lat: q <= 15 ? 41.2815 : 41.2785,
+    lng: q <= 15 ? 69.1935 : 69.1765,
+    aliases: [
+      `чиланзар ${q}`, `чиланзар-${q}`, `чиланзарский ${q}`, `чиланзарский район ${q} квартал`,
+      `чилонзор ${q}`, `chilanzar ${q}`, `chilonzor ${q}`, `chil ${q}`,
+    ],
+  })),
+  ...[1, 2, 3, 4, 5, 6, 7, 8].map((q) => ({
+    label: `Сергели-${q}`,
+    lat: 41.2245 - (q - 1) * 0.0012,
+    lng: 69.2195,
+    aliases: [`сергели ${q}`, `сергели-${q}`, `sergeli ${q}`, `sergeli-${q}`],
+  })),
   { label: 'Ц-1', lat: 41.3125, lng: 69.2935, aliases: ['ц-1', 'ц1', 'c-1', 'c1'] },
   { label: 'Ц-2', lat: 41.3165, lng: 69.2905, aliases: ['ц-2', 'ц2', 'c-2', 'c2'] },
   { label: 'Ц-4', lat: 41.3185, lng: 69.2815, aliases: ['ц-4', 'ц4', 'c-4', 'c4'] },
@@ -707,8 +788,6 @@ const LANDMARK_COORDS = [
   { label: 'Лисунова-4', lat: 41.2875, lng: 69.3495, aliases: ['лисунова 4', 'лисунова-4'] },
   { label: 'Лисунова-2', lat: 41.2905, lng: 69.3435, aliases: ['лисунова 2', 'лисунова-2'] },
   { label: 'Лисунова', lat: 41.2895, lng: 69.3455, aliases: ['лисунова', 'lisunova', 'авиасозлар', 'кадышева'] },
-  { label: 'Сергели-6', lat: 41.2165, lng: 69.2185, aliases: ['сергели 6', 'сергели-6'] },
-  { label: 'Сергели-5', lat: 41.2195, lng: 69.2155, aliases: ['сергели 5', 'сергели-5'] },
   { label: 'Спутник', lat: 41.2245, lng: 69.2225, aliases: ['спутник', 'sputnik'] },
   { label: 'Алгоритм', lat: 41.2635, lng: 69.1585, aliases: ['алгоритм 30', 'алгоритм 31', 'алгоритм', 'algoritm'] },
   { label: 'Дархан', lat: 41.3185, lng: 69.3025, aliases: ['дархан', 'darxon'] },
@@ -795,13 +874,97 @@ export function isCoordsConsistentWithDistrict(lat, lng, expectedDistrict) {
   return minDistanceToDistrictPolygonMeters(lat, lng, canonicalExpected) <= BORDER_TOLERANCE_METERS;
 }
 
+const STREET_CONTEXT_RE =
+  /(?<![\p{L}\p{N}])(?:ул\.?|улица|проспект|пр-т|шоссе|переулок|кўчаси|kochasi|ориентир|ор-р|рядом|вдоль|напротив)(?![\p{L}\p{N}])/iu;
+
+const TYPE_PRIORITY = { zhk: 0, area: 1, poi: 2, street: 3 };
+const UZ_CASE_TAIL_RE = /(?:dagi|larda|lardan|larga|ning|dan|tan|lar|lik|da|ga|ka|qa|ni|li)$/;
+
+const GAZETTEER_INDEX = new Map();
+let GAZETTEER_MAX_WORDS = 4;
+
+function indexGazetteerEntries(entries, sourceRank) {
+  for (const entry of entries) {
+    const phrases = [entry.n, ...(entry.a || [])];
+    for (const p of phrases) {
+      const norm = normalizeUzGeoText(p);
+      if (!norm) continue;
+      const words = norm.split(' ').filter(Boolean);
+      if (words.length === 0 || words.length > 6) continue;
+      if (words.length > GAZETTEER_MAX_WORDS) GAZETTEER_MAX_WORDS = words.length;
+      const key = words.join(' ');
+      let bucket = GAZETTEER_INDEX.get(key);
+      if (!bucket) {
+        bucket = [];
+        GAZETTEER_INDEX.set(key, bucket);
+      }
+      bucket.push({ entry, sourceRank, wordCount: words.length, normKey: key });
+    }
+  }
+}
+
+indexGazetteerEntries(TASHKENT_ALIASES, 0);
+indexGazetteerEntries(OSM_GAZETTEER, 1);
+
+function lookupGazetteerInField(rawField, expectedDistrict, { allowStreets = true, allowPoi = true } = {}) {
+  const hay = normalizeUzGeoText(rawField);
+  if (!hay) return null;
+  const tokens = hay.split(' ').filter(Boolean);
+  if (tokens.length === 0) return null;
+
+  const hasStreetContext = STREET_CONTEXT_RE.test(String(rawField || ''));
+  let best = null;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const maxLen = Math.min(GAZETTEER_MAX_WORDS, tokens.length - i);
+    for (let len = maxLen; len >= 1; len--) {
+      const slice = tokens.slice(i, i + len);
+      const gram = slice.join(' ');
+      let candidates = GAZETTEER_INDEX.get(gram);
+      if (!candidates && slice.length >= 1) {
+        const strippedLast = slice[slice.length - 1].replace(UZ_CASE_TAIL_RE, '');
+        if (strippedLast.length >= 3 && strippedLast !== slice[slice.length - 1]) {
+          candidates = GAZETTEER_INDEX.get([...slice.slice(0, -1), strippedLast].join(' '));
+        }
+      }
+      if (!candidates) continue;
+
+      for (const cand of candidates) {
+        const { entry, sourceRank, wordCount, normKey } = cand;
+        if (entry.t === 'street') {
+          if (!allowStreets) continue;
+          if (sourceRank === 1 && !hasStreetContext && normKey.length < 7) continue;
+        }
+        if (entry.t === 'poi' && !allowPoi) continue;
+        if (!isCoordsConsistentWithDistrict(entry.lat, entry.lng, expectedDistrict)) continue;
+
+        const score =
+          (sourceRank === 0 ? 1000 : 0) +
+          (3 - (TYPE_PRIORITY[entry.t] ?? 3)) * 100 +
+          wordCount * 15 +
+          normKey.length;
+        if (!best || score > best.score) {
+          let streetQuery = null;
+          if (entry.t === 'street' && tokens[i + len] && /^\d{1,4}[а-яa-z]?$/i.test(tokens[i + len])) {
+            streetQuery = `${entry.n} ${tokens[i + len]}`;
+          }
+          best = { entry, sourceRank, score, streetQuery };
+        }
+      }
+    }
+  }
+
+  return best;
+}
+
 /**
  * Определяет максимально точные координаты для пина на карте:
  *   1. Координаты с площадки (если в пределах Ташкента) → precision: 'exact'
  *   2. Ориентир / ЖК / массив / метро из address → title → description → precision: 'landmark'
- *   3. Центроид района → precision: 'district'
+ *   3. Офлайн-справочник Ташкента (алиасы + OSM Gazetteer) → precision: 'landmark'
+ *   4. Центроид района → precision: 'district'
  *
- * @returns {{ lat: number, lng: number, precision: 'exact'|'landmark'|'district', matchedLabel: string|null } | null}
+ * @returns {{ lat: number, lng: number, precision: 'exact'|'landmark'|'district', matchedLabel: string|null, streetQuery?: string|null } | null}
  */
 export function resolvePreciseCoords(listing = {}) {
   const rawLat = listing.geo_coords?.lat ?? listing.lat;
@@ -838,6 +1001,19 @@ export function resolvePreciseCoords(listing = {}) {
     }
   }
 
+  for (const field of fields) {
+    const gaz = lookupGazetteerInField(field, canonical, { allowStreets: true, allowPoi: true });
+    if (gaz) {
+      return {
+        lat: gaz.entry.lat,
+        lng: gaz.entry.lng,
+        precision: 'landmark',
+        matchedLabel: gaz.entry.n,
+        ...(gaz.streetQuery ? { streetQuery: gaz.streetQuery } : {}),
+      };
+    }
+  }
+
   const centroid = DISTRICT_CENTROIDS.find((c) => c.canonical === canonical);
   if (centroid) {
     return { lat: centroid.lat, lng: centroid.lng, precision: 'district', matchedLabel: null };
@@ -851,15 +1027,20 @@ export function clearYandexGeocodeCache() {
   yandexGeocodeCache.clear();
 }
 
+const YANDEX_REJECTED_KINDS = new Set(['locality', 'province', 'district', 'area', 'country']);
+
 /**
  * Геокодер Яндекс.Карт (fallback, когда нет точных координат и не сработал локальный словарь).
- * Проверяет, что найденная точка попадает в реальные OSM-полигоны 12 районов Ташкента.
+ * Отбрасывает общие заглушки (locality/province/district) и проверяет OSM-полигоны.
  *
  * @param {string} query адрес, улица, ЖК или ориентир
- * @param {{ apiKey?: string, fetchImpl?: typeof fetch }} [options]
+ * @param {{ apiKey?: string, fetchImpl?: typeof fetch, cacheGet?: Function, cacheSet?: Function }} [options]
  * @returns {Promise<{ lat: number, lng: number, district: string|null, matchedLabel: string } | null>}
  */
-export async function geocodeWithYandex(query, { apiKey = process.env.YANDEX_GEOCODER_API_KEY, fetchImpl = fetch } = {}) {
+export async function geocodeWithYandex(
+  query,
+  { apiKey = process.env.YANDEX_GEOCODER_API_KEY, fetchImpl = fetch, cacheGet = null, cacheSet = null } = {}
+) {
   const cleanQuery = String(query || '').replace(/\s+/g, ' ').trim();
   if (!apiKey || cleanQuery.length < 3) return null;
 
@@ -867,6 +1048,13 @@ export async function geocodeWithYandex(query, { apiKey = process.env.YANDEX_GEO
   if (!cacheKey) return null;
   if (yandexGeocodeCache.has(cacheKey)) {
     return yandexGeocodeCache.get(cacheKey);
+  }
+  if (typeof cacheGet === 'function') {
+    const dbHit = await cacheGet(cacheKey);
+    if (dbHit !== undefined) {
+      yandexGeocodeCache.set(cacheKey, dbHit);
+      return dbHit;
+    }
   }
 
   try {
@@ -881,9 +1069,18 @@ export async function geocodeWithYandex(query, { apiKey = process.env.YANDEX_GEO
 
     const data = await res.json();
     const geoObject = data?.response?.GeoObjectCollection?.featureMember?.[0]?.GeoObject;
+    const meta = geoObject?.metaDataProperty?.GeocoderMetaData;
+    const kind = String(meta?.kind || '').toLowerCase();
+    if (kind && YANDEX_REJECTED_KINDS.has(kind)) {
+      yandexGeocodeCache.set(cacheKey, null);
+      if (typeof cacheSet === 'function') await cacheSet(cacheKey, null);
+      return null;
+    }
+
     const posStr = geoObject?.Point?.pos;
     if (!posStr) {
       yandexGeocodeCache.set(cacheKey, null);
+      if (typeof cacheSet === 'function') await cacheSet(cacheKey, null);
       return null;
     }
 
@@ -900,10 +1097,11 @@ export async function geocodeWithYandex(query, { apiKey = process.env.YANDEX_GEO
     const polyDistrict = pointInTashkentPolygons(lat, lng);
     if (!polyDistrict) {
       yandexGeocodeCache.set(cacheKey, null);
+      if (typeof cacheSet === 'function') await cacheSet(cacheKey, null);
       return null;
     }
 
-    const components = geoObject?.metaDataProperty?.GeocoderMetaData?.Address?.Components || [];
+    const components = meta?.Address?.Components || [];
     let componentDistrict = null;
     for (const comp of components) {
       if (comp?.kind === 'district' || comp?.kind === 'area') {
@@ -916,6 +1114,7 @@ export async function geocodeWithYandex(query, { apiKey = process.env.YANDEX_GEO
     const matchedLabel = String(geoObject?.name || cleanQuery).trim();
     const result = { lat, lng, district, matchedLabel };
     yandexGeocodeCache.set(cacheKey, result);
+    if (typeof cacheSet === 'function') await cacheSet(cacheKey, result);
     return result;
   } catch (err) {
     console.warn(`[geocodeWithYandex] ошибка для "${cleanQuery}": ${err.message}`);
@@ -932,10 +1131,17 @@ export function extractGeocodeQuery(listing = {}) {
     return String(listing.address).trim().slice(0, 80);
   }
   const text = `${listing.title || ''}\n${stripProximityPhrases(listing.description || listing.raw_text || '')}`;
-  const zhk = text.match(/(?:ЖК|JK)\s+[«"']?([A-Za-zА-Яа-яёЁ0-9\s'-]{3,35})/i);
+  const zhk = text.match(/(?<![\p{L}\p{N}])(?:ЖК|JK)(?![\p{L}\p{N}])\s+[«"']?([A-Za-zА-Яа-яёЁ0-9\s'-]{3,35})/iu);
   if (zhk) return `ЖК ${zhk[1].trim()}`;
 
-  const street = text.match(/(?:ул\.?|улица|проспект|пр-т|кўчаси|kochasi|махалля|mahalla|ориентир|mo['’`ʻ]?ljal)\s*[:\-–]?\s*([A-Za-zА-Яа-яёЁ0-9\s'-]{3,45})/i);
+  const brandZhk = text.match(/(?<![\p{L}\p{N}])((?:NRG|Assalom|Murad\s+Buildings)\s+[A-Za-zА-Яа-яёЁ0-9'-]+(?:\s+[A-Za-zА-Яа-яёЁ0-9'-]+)?)(?![\p{L}\p{N}])/iu);
+  if (brandZhk) return brandZhk[1].trim();
+
+  const suffixZhk = text.match(/(?<![\p{L}\p{N}])([A-Za-zА-Яа-яёЁ0-9'-]+(?:\s+[A-Za-zА-Яа-яёЁ0-9'-]+){0,2}\s+(?:Residence|City|Towers|Park|Plaza|Avenue|Square)(?:\s+(?!Продает|Сдает|Аренд|Квартир|Сотила|Sotiladi|Ijaraga)[A-ZА-ЯЁ][A-Za-zА-Яа-яёЁ0-9'-]+)?)(?![\p{L}\p{N}])/iu);
+  if (suffixZhk) return suffixZhk[1].trim();
+
+  const rawCombined = `${listing.title || ''}\n${listing.description || listing.raw_text || ''}`;
+  const street = rawCombined.match(/(?<![\p{L}\p{N}])(?:ориентир|ор-р|mo['’`ʻ]?ljal|рядом\s+с|ул\.?|улица|проспект|пр-т|кўчаси|kochasi|махалля|mahalla)(?![\p{L}\p{N}])\s*[:\-–]?\s*([A-Za-zА-Яа-яёЁ0-9\s'-]{3,45})/iu);
   if (street) return street[1].trim();
 
   return null;
@@ -950,11 +1156,27 @@ export function extractGeocodeQuery(listing = {}) {
  */
 export async function resolvePreciseCoordsAsync(listing = {}, geocodeOptions = {}) {
   const sync = resolvePreciseCoords(listing);
+  const expectedDistrict = normalizeDistrict(listing.district);
+  if (sync?.streetQuery) {
+    const streetQuery =
+      expectedDistrict && !normalizeDistrict(sync.streetQuery)
+        ? `${sync.streetQuery}, ${expectedDistrict} район`
+        : sync.streetQuery;
+    const yandexStreet = await geocodeWithYandex(streetQuery, geocodeOptions);
+    if (yandexStreet && isCoordsConsistentWithDistrict(yandexStreet.lat, yandexStreet.lng, expectedDistrict)) {
+      return {
+        lat: yandexStreet.lat,
+        lng: yandexStreet.lng,
+        precision: 'yandex',
+        matchedLabel: yandexStreet.matchedLabel,
+        district: yandexStreet.district,
+      };
+    }
+  }
   if (sync && (sync.precision === 'exact' || sync.precision === 'landmark')) {
     return sync;
   }
 
-  const expectedDistrict = normalizeDistrict(listing.district);
   const baseQuery = extractGeocodeQuery(listing);
   if (baseQuery) {
     const query =

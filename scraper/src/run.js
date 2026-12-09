@@ -21,6 +21,8 @@ import {
   countListingsByPhone,
   countListingsBySellerName,
   getApartmentSaleMedians,
+  getGeoCache,
+  saveGeoCache,
 } from './db.js';
 import { classifyOlxUncheckedWithFreeAi } from './freeAiClassify.js';
 import { normalizeDistrict } from './districts.js';
@@ -28,7 +30,7 @@ import { detectDistrict, detectTashkentRegion, resolvePreciseCoordsAsync } from 
 import { parsePublishedAt } from './publicationDate.js';
 import { parsePrice, toUsd } from './priceParser.js';
 import { cleanAgentBacklog } from './cleanAgentMessages.js';
-import { findAgentTextSignal } from './agentSignals.js';
+import { findAgentTextSignal, extractUniquePhones } from './agentSignals.js';
 import { normalizePhone } from './phone.js';
 import { extractListingInfo, extractListingInfoRegexOnly } from './extractListingInfo.js';
 import { detectMarketSegment } from './marketSegment.js';
@@ -682,13 +684,16 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
     // Если точных координат и локального ориентира нет, пробуем Яндекс Геокодер (до saveListing и Telegram)
     const resolvedCoords = regionInfo.isRegionOnly
       ? null
-      : await resolvePreciseCoordsAsync({
-          title: item.title,
-          address: item.address || '',
-          district,
-          raw_text: details?.description || rawText,
-          geo_coords: item.geo_coords || null,
-        });
+      : await resolvePreciseCoordsAsync(
+          {
+            title: item.title,
+            address: item.address || '',
+            district,
+            raw_text: details?.description || rawText,
+            geo_coords: item.geo_coords || null,
+          },
+          { cacheGet: getGeoCache, cacheSet: saveGeoCache }
+        );
     if (!district && resolvedCoords?.district) {
       district = normalizeDistrict(resolvedCoords.district);
     }
@@ -796,6 +801,7 @@ async function processSource(fetchList, fetchDetails, sourceName, dealType, fetc
       sellerIsOrganization: !!item.seller_is_organization,
       sellerName,
       sellerNameLooksLikePerson,
+      softMultiPhone: extractUniquePhones(rawText).size === 2,
       source: item.source,
     });
 

@@ -93,7 +93,7 @@ test('buildPostCaption formats clean scannable Telegram post within 1024 chars',
   assert.ok(!caption.includes('сум'));
   assert.ok(caption.includes('• Новостройка · кирпичный · евроремонт'));
   assert.ok(caption.includes('• С мебелью · техника (кондиционер) · торг'));
-  assert.ok(caption.includes('📍 Мирабадский · ЖК NRG Oybek · м. Ойбек'));
+  assert.ok(caption.includes('📍 Мирабадский · ЖК NRG Oybek · 🚇 ~'));
   assert.ok(caption.includes('<blockquote expandable>Светлая квартира с евроремонтом'));
   assert.ok(caption.includes('</blockquote>'));
   assert.ok(!caption.includes('https://olx.uz/spam'));
