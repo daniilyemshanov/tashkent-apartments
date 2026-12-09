@@ -678,4 +678,28 @@ test('Reply with "3-й это агент" on 5-item list resolves #3 via shownBy
   );
   assert.ok(fallbackRes.ok);
   assert.deepEqual(flaggedFallback, [{ id: 'olx_ent_3', by: 'Tim' }]);
+
+  // 4. Ошибка БД при пометке не выбрасывает исключение в верхний catch, а отвечает понятно
+  const errMsgs = [];
+  const errRes = await handleTgAiChat(
+    { chat: { id: -1001, type: 'supergroup' }, from: { id: 42, first_name: 'Tim' }, message_id: 13, text: '3-й это агент' },
+    '3-й это агент',
+    {
+      ts: Date.now(),
+      day: curState.day,
+      count: 1,
+      botMsgIds: [13],
+      msgs: [],
+      lastShown: [{ num: 3, id: 'olx_err_3', title: 'Err 3' }],
+      extraPool: [],
+    },
+    {
+      ...deps,
+      sendMessage: async (_c, txt) => { errMsgs.push(txt); return { ok: true, result: { message_id: 99 } }; },
+      flagAgent: async () => { throw new Error('DB timeout'); },
+    }
+  );
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.error, 'flag_failed');
+  assert.ok(errMsgs.some((t) => t.includes('Не удалось обновить статус объявления в базе')));
 });

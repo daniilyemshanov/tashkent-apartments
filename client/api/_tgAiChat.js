@@ -71,9 +71,12 @@ function extractListingUrlFromReply(replyTo, num) {
 
 async function findListingByUrl(url) {
   if (!url) return null;
-  const { data, error } = await supabase.from('listings').select('id,title,price,district,url').eq('url', url).maybeSingle();
-  throwOnSupabaseError('findListingByUrl', error);
-  return data || null;
+  const { data, error } = await supabase.from('listings').select('id,title,price,district,url').eq('url', url).limit(1);
+  if (error) {
+    console.error('[tgAiChat] findListingByUrl error:', error.message);
+    return null;
+  }
+  return data?.[0] || null;
 }
 
 function parseShownDetailNumbers(text) {
@@ -394,46 +397,71 @@ export async function handleTgAiChat(message, text, state = null, deps = {}) {
     if (!target && message.reply_to_message?.from?.is_bot) {
       const urlFromReply = extractListingUrlFromReply(message.reply_to_message, flagNum);
       if (urlFromReply) {
-        const findByUrlFn = deps.findListingByUrl || findListingByUrl;
-        const found = await findByUrlFn(urlFromReply);
-        if (found) target = { num: flagNum, ...found };
+        try {
+          const findByUrlFn = deps.findListingByUrl || findListingByUrl;
+          const found = await findByUrlFn(urlFromReply);
+          if (found) target = { num: flagNum, ...found };
+        } catch (err) {
+          console.error('[tgAiChat] findListingByUrl failed:', err);
+        }
       }
     }
-    if (!target) {
+    if (!target?.id) {
       await sendMsg(chatId, `Не нашёл вариант #${flagNum} среди последних показанных.`, extra);
       return { ok: false, error: 'not_found' };
     }
     const actorName = [message.from.first_name, message.from.last_name].filter(Boolean).join(' ') || message.from.username || String(userId);
     const flagFn = deps.flagAgent || flagListingAsAgent;
-    await flagFn(target.id, actorName);
+    try {
+      await flagFn(target.id, actorName);
+    } catch (err) {
+      console.error('[tgAiChat] flagAgent error:', err);
+      await sendMsg(
+        chatId,
+        '⚠️ Не удалось обновить статус объявления в базе. Попробуйте позже или нажмите «🚫 Это агент» под постом в группе.',
+        extra
+      ).catch(() => null);
+      return { ok: false, error: 'flag_failed' };
+    }
 
     const nextShown = lastShown.filter((it) => it.num !== flagNum);
     const nextPool = [...extraPool];
     const replacementRaw = nextPool.shift();
     let replyHtml = `🚫 Пометил вариант #${flagNum} как агента и убрал из поиска.`;
     if (replacementRaw) {
-      const replacement = toShownItem(replacementRaw, flagNum);
-      nextShown.push(replacement);
-      nextShown.sort((a, b) => a.num - b.num);
-      replyHtml += `\n\nЗамена из того же поиска:\n${formatItemCard(replacement, flagNum, {})}`;
+      try {
+        const replacement = toShownItem(replacementRaw, flagNum);
+        nextShown.push(replacement);
+        nextShown.sort((a, b) => a.num - b.num);
+        replyHtml += `\n\nЗамена из того же поиска:\n${formatItemCard(replacement, flagNum, {})}`;
+      } catch (err) {
+        console.error('[tgAiChat] replacement format error:', err);
+      }
     }
 
-    const sent = await sendMsg(chatId, replyHtml, { ...extra, reply_to_message_id: message.message_id });
+    let sent = await sendMsg(chatId, replyHtml, { ...extra, reply_to_message_id: message.message_id }).catch(() => null);
+    if (!sent || sent.ok === false) {
+      sent = await sendMsg(chatId, replyHtml, extra).catch(() => null);
+    }
     const botMsgId = sent?.result?.message_id;
     if (replyToId && shownByMsgId[String(replyToId)]) {
       shownByMsgId[String(replyToId)] = nextShown.map((it) => ({ num: it.num, id: it.id, title: it.title, price: it.price, district: it.district, url: it.url }));
     }
-    await saveChatFn(chatId, userId, {
-      msgs: [...msgs, { role: 'user', content: userText }, { role: 'assistant', content: `Пометил #${flagNum} как агента.` }].slice(-KEEP_MSGS),
-      botMsgIds: [...new Set([...(cur.botMsgIds || []), botMsgId].filter(Boolean))].slice(-15),
-      lastFilters: prevFilters,
-      lastShown: nextShown,
-      extraPool: nextPool,
-      shownByMsgId,
-      day,
-      count: count + 1,
-      ts: Date.now(),
-    });
+    try {
+      await saveChatFn(chatId, userId, {
+        msgs: [...msgs, { role: 'user', content: userText }, { role: 'assistant', content: `Пометил #${flagNum} как агента.` }].slice(-KEEP_MSGS),
+        botMsgIds: [...new Set([...(cur.botMsgIds || []), botMsgId].filter(Boolean))].slice(-15),
+        lastFilters: prevFilters,
+        lastShown: nextShown,
+        extraPool: nextPool,
+        shownByMsgId,
+        day,
+        count: count + 1,
+        ts: Date.now(),
+      });
+    } catch (err) {
+      console.error('[tgAiChat] saveChat after flagAgent error:', err);
+    }
     return { ok: true, html: replyHtml, botMsgId, flaggedId: target.id, replacementId: replacementRaw?.id || null };
   }
 
